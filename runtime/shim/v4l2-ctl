@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Minimal v4l2-ctl compatibility command for the simulator.
+
+The real application uses v4l2-ctl for format discovery and control settings.
+This command reports a stable MJPG device and accepts all control operations.
+"""
+import re
+import sys
+
+CONTROLS = {
+    "brightness": ("int", 0, 255, 1, 128),
+    "contrast": ("int", 0, 255, 1, 128),
+    "saturation": ("int", 0, 255, 1, 128),
+    "sharpness": ("int", 0, 255, 1, 128),
+    "gain": ("int", 0, 255, 1, 0),
+    "gamma": ("int", 100, 300, 1, 100),
+    "exposure_auto": ("menu", 1, 3, 1, 3),
+    "exposure_absolute": ("int", 1, 5000, 1, 150),
+    "white_balance_temperature": ("int", 2800, 6500, 1, 4600),
+    "white_balance_temperature_auto": ("bool", 0, 1, 1, 1),
+    "focus": ("int", 0, 255, 1, 128),
+    "focus_auto": ("bool", 0, 1, 1, 1),
+    "focus_automatic_continuous": ("bool", 0, 1, 1, 1),
+}
+
+
+def _value_for(key):
+    return CONTROLS.get(key, ("int", 0, 255, 1, 128))[4]
+
+
+def main(argv):
+    if "--list-devices" in argv:
+        print("/dev/video0 (SIM Camera):")
+        print("\t/dev/video0")
+        print("/dev/video2 (SIM Camera):")
+        print("\t/dev/video2")
+        return 0
+    if "--list-formats-ext" in argv:
+        for fmt in ("MJPG", "YUYV"):
+            print(f"[0]: '{fmt}' (Motion-JPEG, compressed)" if fmt == "MJPG" else f"[1]: '{fmt}' (YUYV 4:2:2)")
+            for w, h in ((3840, 3104), (1920, 1080), (1280, 720)):
+                print(f"\tSize: Discrete {w}x{h}")
+                print("\t\tInterval: Discrete 0.067s (15.000 fps)")
+        return 0
+    if "-l" in argv or "--list-ctrls" in argv:
+        for name, (typ, mn, mx, step, default) in CONTROLS.items():
+            print(f"{name} 0x00980900 ({typ}) min={mn} max={mx} step={step} default={default} value={default}")
+            if typ == "menu":
+                for idx, label in ((1, "Manual Mode"), (3, "Aperture Priority Mode")):
+                    print(f"\t{idx}: {label}")
+        return 0
+    keys = []
+    for arg in argv:
+        if arg.startswith("--get-ctrl="):
+            keys.extend(arg.split("=", 1)[1].split(","))
+        if arg.startswith("--set-ctrl="):
+            # Accept all writes; no real hardware exists.
+            return 0
+    if keys:
+        for key in keys:
+            print(f"{key}: {_value_for(key)}")
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

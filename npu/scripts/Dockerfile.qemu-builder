@@ -1,0 +1,10 @@
+FROM ubuntu:24.04
+RUN sed -i 's|http://archive.ubuntu.com/ubuntu/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu/|; s|http://security.ubuntu.com/ubuntu/|http://mirrors.tuna.tsinghua.edu.cn/ubuntu/|' /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get -o Acquire::Retries=5 update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential ninja-build libglib2.0-dev libfdt-dev libpixman-1-dev libslirp-dev \
+      pkg-config git python3 python3-venv python3-pip wget curl ca-certificates \
+      gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross \
+      libdrm-dev cpio file e2fsprogs \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /work

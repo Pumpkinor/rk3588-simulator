@@ -1,0 +1,4235 @@
+diff --git a/openrknn/Makefile b/openrknn/Makefile
+index 3cf569a..3a06d76 100644
+--- a/openrknn/Makefile
++++ b/openrknn/Makefile
+@@ -11,7 +11,8 @@ SRCS = src/openrknn_api.c \
+        src/openrknn_memory.c \
+        src/openrknn_input.c \
+        src/openrknn_run.c \
+-       src/openrknn_output.c
++       src/openrknn_output.c \
++       src/openrknn_cpu.c
+ 
+ OBJS = $(SRCS:.c=.o)
+ 
+diff --git a/openrknn/src/openrknn.h b/openrknn/src/openrknn.h
+index ce2b9f4..e596b55 100644
+--- a/openrknn/src/openrknn.h
++++ b/openrknn/src/openrknn.h
+@@ -175,6 +175,17 @@ struct orknn_op_info {
+     uint32_t softmax_rmax_tidx;
+     uint32_t softmax_rsum_tidx;
+ 
++    /* Compile-time weight blobs of an exNorm op (LayerNorm over the
++     * channel axis).  The op lowers to FC reduce-means and two 1x1
++     * "broadcast" convs; the broadcast kernels are top-level tensors
++     * named `{output[0].name}_reduce_mean_output_weight*` and
++     * `{output[0].name}_invsqrt_output_weight*`, resolved by name like
++     * the softmax blobs above.  The reduce-mean kernels themselves are
++     * input_tensors[4] (fp16, the mean) and [5] (bf16, the variance).
++     * UINT32_MAX when not found. */
++    uint32_t exnorm_rm_wt_tidx;
++    uint32_t exnorm_inv_wt_tidx;
++
+     /* Number of NPU task slots this op reserves in the task BO.
+      * Extracted from FB field 10 (see docs/segmentation_from_fb.md):
+      *    f[10][2] == 0  → task_count = f[10][1]  (activation-LUT ops)
+@@ -257,6 +268,10 @@ struct orknn_model {
+      * and constant tensors have offset 0 here and are not referenced
+      * in activation BO reads. NULL until parse_fb_tensor_offsets runs. */
+     uint32_t *tensor_offsets;
++    /* Per-tensor native byte size (FB tensor.f[12]), parallel to
++     * tensor_offsets[]. Sizes the activation BO from the memory plan.
++     * NULL until parse_fb_tensor_offsets runs. */
++    uint32_t *tensor_sizes;
+     /* Per-tensor weight-data blob index (FB tensor.f[18]). Non-zero
+      * only for tensors whose data is stored in the weight BO.
+      * 0xFFFFFFFF = no weight blob index (activation/intermediate tensor).
+@@ -271,6 +286,33 @@ struct orknn_model {
+      * directly into wt_blob_offsets[]. */
+     uint32_t *wt_blob_offsets;
+     uint32_t  wt_blob_count;
++    /* FB tensor.f[4] logical dims as [N, C, H, W] (missing leading dims
++     * are 1), 4 uint32 per tensor, parallel to tensor_offsets[]. */
++    uint32_t *tensor_dims;
++    /* FB tensor.f[3] native dims, 6 uint32 per tensor: [N, C1, H, W, C2]
++     * with C2 channels per 16-byte atom when tensor_native_n == 5; conv
++     * weights carry [1, 1, 1, 1, K, IC_pad] (tensor_native_n == 6). */
++    uint32_t *tensor_native;
++    uint8_t  *tensor_native_n;
++    /* FB tensor.f[0] low byte: 10 = FP16, 1 = FP32 (constants). */
++    uint8_t  *tensor_dtype;
++    /* First byte of FB op.f[8]: the Concat/Split axis, Transpose flags. */
++    uint8_t  *op_attr8;
++    /* FB op.f[9] parameter blobs (pointer into file_data + length) and
++     * the decoded attributes (struct orknn_op_attr array, 6 per op,
++     * decoded lazily by openrknn_cpu.c). */
++    const uint8_t **op_params;
++    uint32_t  *op_param_len;
++    void     *op_attrs;
++    uint32_t *op_attr_count;
++    /* Per op: 1 = the runtime executes this op on the CPU instead of
++     * submitting its tasks (see openrknn_cpu.c). */
++    uint8_t  *op_cpu;
++    uint32_t  n_cpu_ops;
++    /* Per op: 1 = a CPU op that owns no task at all (a Reshape whose output
++     * got a storage slot of its own).  The task stream never visits it, so
++     * the runner executes it when the stream passes its op index. */
++    uint8_t  *op_taskless;
+     /* Subgraph output tensor indices — the tensors whose data lands in
+      * output BOs rather than the activation BO. Used to decide whether
+      * a REFORMAT task's DPU_DST_BASE should point at `out_base` or at
+@@ -280,6 +322,9 @@ struct orknn_model {
+     /* Per-subgraph-output-index: which tensor each output maps to and
+      * its corresponding output BO index. m->n_outputs entries. */
+     uint32_t *sg_output_tensor_idx;
++    /* Subgraph input tensor indices, parallel to m->inputs[] (n_inputs
++     * entries): the tensor whose user data rknn_inputs_set writes. */
++    uint32_t *sg_input_tensor_idx;
+     /* Phase 3b: pre-processing config parsed from the header `attrs`
+      * Python-dict string. Used to compute CVT register values for the
+      * first conv op that reads raw user input. */
+@@ -309,11 +354,17 @@ struct orknn_context {
+     struct orknn_bo activation_bo;
+     struct orknn_bo *input_bos;
+     struct orknn_bo *output_bos;
++    /* Lazily allocated BO for the tensor-record pseudo tasks of the CPU
++     * fallback (one task header + its register stream, openrknn_cpu.c). */
++    struct orknn_bo tmap_bo;
+     /* Execution state */
+     rknn_core_mask core_mask;
+     int64_t hw_elapse_time;
+     uint64_t frame_id;
+     uint32_t run_count;
++    /* Last op produced by a fused CPU sequence; intervening CPU ops still
++     * submit their zero-enable tasks but need not move the tensor again. */
++    uint32_t cpu_skip_until;
+     /* Output discovery: offsets within activation BO where the final
+      * output tensors live. Discovered from proxy's rknn_outputs_get
+      * during init. */
+@@ -384,6 +435,8 @@ int  orknn_bo_create_flags(int fd, uint32_t size, uint32_t flags, struct orknn_b
+ void orknn_bo_destroy(int fd, struct orknn_bo *bo);
+ int  orknn_bo_sync_to_device(int fd, struct orknn_bo *bo);
+ int  orknn_bo_sync_from_device(int fd, struct orknn_bo *bo);
++int  orknn_bo_sync_range(int fd, struct orknn_bo *bo, uint64_t offset,
++                         uint64_t size, uint32_t flags);
+ int  orknn_npu_submit(int fd, struct orknn_bo *task_bo,
+                       struct orknn_segment *seg, uint32_t core_mask);
+ int  orknn_npu_submit_multicore(int fd, struct orknn_bo *task_bo,
+@@ -406,15 +459,50 @@ int orknn_own_destroy_mem(struct orknn_context *ctx, rknn_tensor_mem *mem);
+ /* Phase 3: allocate all model BOs during init */
+ int orknn_alloc_model_bos(struct orknn_context *ctx);
+ 
++/* Tensor that physically holds the data of tensor `ti`: the output of an
++ * op that never executes (a Reshape view without tasks) is the same
++ * storage as that op's input.  `ti` itself whenever an executing op
++ * produces it (openrknn_model.c). */
++uint32_t orknn_tensor_holder(const struct orknn_model *m, uint32_t ti);
++
++/* Subgraph input index (0..n_inputs-1) whose user data lives in tensor
++ * `ti` (views followed), -1 when `ti` is not a model input. */
++int orknn_input_index_of(const struct orknn_model *m, uint32_t ti);
++
+ /* Phase 4: input */
+ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+                          rknn_input inputs[]);
+ 
+ /* Phase 5: execution */
++void orknn_own_prepare_run(struct orknn_context *ctx);
+ int orknn_own_run(struct orknn_context *ctx, rknn_run_extend *extend);
+ 
+ /* Phase 6: output */
+ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+                           rknn_output outputs[], rknn_output_extend *extend);
+ 
++/* ======================================================================
++ * CPU fallback (openrknn_cpu.c)
++ * ====================================================================== */
++
++/* Mark the ops that run on the CPU. Call after the BOs are allocated. */
++int  orknn_cpu_detect(struct orknn_context *ctx);
++/* Execute one CPU op: reads its input tensors, writes output_tensors[0]. */
++int  orknn_cpu_run_op(struct orknn_context *ctx, uint32_t op);
++int  orknn_cpu_record_outputs(struct orknn_context *ctx, uint32_t op);
++const float *orknn_f16_to_f32_lut(void);
++/* 1 when the op producing tensor `ti` runs on the CPU (FP16 NCHW data). */
++int  orknn_tensor_from_cpu_op(struct orknn_context *ctx, uint32_t ti);
++/* Storage a CPU op wrote tensor `ti` to: its output BO, else the activation
++ * BO at the tensor's own offset (NULL without storage). */
++uint8_t *orknn_cpu_tensor_base(struct orknn_context *ctx, uint32_t ti,
++                               uint32_t *size);
++/* 1 when the CPU fallback stores tensor `ti` as contiguous FP16 NCHW. */
++int  orknn_cpu_tensor_is_planar(struct orknn_context *ctx, uint32_t ti);
++/* Decoded op attributes: scalar lookup / int list by index name. */
++int  orknn_op_attr_int(struct orknn_model *m, uint32_t op, const char *key,
++                       int def_val);
++int  orknn_op_attr_list(struct orknn_model *m, uint32_t op, const char *key,
++                        int32_t *out, int max_n);
++
+ #endif /* OPENRKNN_H */
+diff --git a/openrknn/src/openrknn_api.c b/openrknn/src/openrknn_api.c
+index ddd2564..0409721 100644
+--- a/openrknn/src/openrknn_api.c
++++ b/openrknn/src/openrknn_api.c
+@@ -150,10 +150,25 @@ int rknn_destroy(rknn_context context)
+     free(ctx->model.segments);
+     free(ctx->model.ops);
+     free(ctx->model.tensor_offsets);
++    free(ctx->model.tensor_sizes);
+     free(ctx->model.tensor_weight_blob);
+     free(ctx->model.wt_blob_offsets);
+     free(ctx->model.tensor_is_sg_output);
+     free(ctx->model.sg_output_tensor_idx);
++    free(ctx->model.sg_input_tensor_idx);
++    free(ctx->model.tensor_dims);
++    free(ctx->model.tensor_native);
++    free(ctx->model.tensor_native_n);
++    free(ctx->model.tensor_dtype);
++    free(ctx->model.op_attr8);
++    free(ctx->model.op_params);
++    free(ctx->model.op_param_len);
++    free(ctx->model.op_attrs);
++    free(ctx->model.op_attr_count);
++    free(ctx->model.op_cpu);
++    free(ctx->model.op_taskless);
++    if (ctx->tmap_bo.map)
++        orknn_bo_destroy(ctx->npu_fd, &ctx->tmap_bo);
+     free(ctx->input_bos);
+     free(ctx->output_bos);
+ 
+diff --git a/openrknn/src/openrknn_cpu.c b/openrknn/src/openrknn_cpu.c
+new file mode 100644
+index 0000000..492ea11
+--- /dev/null
++++ b/openrknn/src/openrknn_cpu.c
+@@ -0,0 +1,2408 @@
++/*
++ * openrknn — CPU fallback for operators with an unverifiable regcmd lowering
++ *
++ * Some operator lowerings of the RKNN compiler are pure data-movement
++ * chains whose exact hardware semantics cannot be reproduced from the
++ * register templates alone:
++ *
++ *   - Transpose, exSoftmax13 and Reshape stage data through scratch tensors
++ *     with INT16 "reformat" tasks. Those tasks transpose between the NC1HWC2
++ *     atom layout and a channel-planar layout (the same mechanism converts a
++ *     model output to its native NCHW layout); their per-task geometry is
++ *     not derivable without a hardware oracle.
++ *   - a few ops can be routed here explicitly (ORKNN_CPU_OPS) when their
++ *     NPU lowering is not modelled by the emulator.
++ *
++ * Those ops are small (they move at most a few hundred thousand elements),
++ * so the runtime executes them on the CPU from the FlatBuffer metadata
++ * instead of submitting their tasks:
++ *
++ *   - op type + inputs/outputs        (FB op fields 1 / 4 / 5)
++ *   - op attributes (perm, axis, ...) (FB op fields 8 / 9)
++ *   - tensor logical dims             (FB tensor field 4, NCHW)
++ *   - tensor memory plan              (FB tensor field 13)
++ *
++ * Tensors are FP16 in NC1HWC2 ([N, C/8, H, W, 8], 16-byte atoms); model
++ * outputs with a 3-D native shape and INT16-reformat results are FP16 NCHW;
++ * constants live in the weight BO. The fallback de-tiles to a float array,
++ * applies the operator and re-tiles. The decision which ops run on the CPU
++ * is made once by orknn_cpu_detect(); every other op keeps running on the
++ * NPU. The tasks of a CPU op are still submitted with a zero unit-enable
++ * mask so the NPU register file stays valid for later compact tasks.
++ *
++ * After a CPU op wrote a tensor, `orknn_cpu_record_outputs()` submits one
++ * "tensor record" pseudo task per output (enable mask 0, magic in
++ * PC_VERSION, see ORKNN_TMAP_MAGIC). The emulator uses it to refresh its
++ * tensor-stride cache, which NPU consumers rely on for tiled reads.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "openrknn.h"
++#include <stdlib.h>
++#include <stddef.h>
++#include <string.h>
++#include <math.h>
++
++#define ORKNN_ATTRS_PER_OP 8
++#define ORKNN_ATTR_MAX_VALS 16
++/* exSoftmax lowerings with at least this many tasks stage a per-position
++ * channel softmax through dozens of copy / FC tasks. */
++#define ORKNN_SOFTMAX_CPU_TASKS 16
++/* 'RKTM': marker of a tensor-record pseudo task (PC_VERSION register). */
++#define ORKNN_TMAP_MAGIC 0x524b544du
++#define ORKNN_TMAP_CMD_OFF 64
++#define ORKNN_MIN2(a, b) ((a) < (b) ? (a) : (b))
++
++struct orknn_op_attr {
++    char    key[24];
++    uint8_t is_list;
++    uint8_t n;
++    int32_t v[ORKNN_ATTR_MAX_VALS];
++};
++
++struct task_entry {
++    uint32_t f[7];
++    uint32_t pad;
++    uint64_t regcmd_addr;
++} __attribute__((packed));
++
++/* Storage format of a tensor for the fallback. */
++enum {
++    TF_NC1HWC2 = 0,   /* [N, C/8, H, W, 8] FP16 atoms                     */
++    TF_PLANAR = 1,   /* [N, C, H, W] FP16 (3-D native model outputs)     */
++    TF_FP16    = 2,  /* [N, C, H, W] FP16, contiguous (scalar constants)  */
++    TF_FP32    = 3   /* [N, C, H, W] FP32, contiguous (scalar constants)  */
++};
++
++/* ======================================================================
++ * Op attribute blob (FB op field 9)
++ *
++ *   u32 total_len, then attributes until the end of the blob:
++ *     0x03 <name\0> u32 len
++ *     0x02 "dtype\0" u32 slen <type string, "i" = int, "is" = int list>
++ *   int:      0x00 0x10 "value\0" u32 value
++ *   int list: 0x04 "value\0" u32 len (0x10 "<index>\0" u32 value)*
++ *   each attribute ends with 0x00 padding.
++ * ====================================================================== */
++
++static uint32_t rd_u32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static int cstr_in(const uint8_t *p, const uint8_t *end, size_t *len)
++{
++    size_t n = 0;
++    while (p + n < end && p[n] != 0) n++;
++    if (p + n >= end) return 0;   /* no terminator inside the blob */
++    *len = n;
++    return 1;
++}
++
++static const uint8_t *parse_attr(struct orknn_op_attr *a, const uint8_t *p,
++                                 const uint8_t *end)
++{
++    memset(a, 0, sizeof(*a));
++    if (end - p < 2 || *p != 0x03) return NULL;
++    p++;
++    size_t nl;
++    if (!cstr_in(p, end, &nl) || nl == 0 || nl >= sizeof(a->key)) return NULL;
++    memcpy(a->key, p, nl + 1);
++    p += nl + 1;
++    if (end - p < 4) return NULL;
++    p += 4;                                   /* attribute length */
++    if (end - p < 11 || *p != 0x02 || memcmp(p + 1, "dtype\0", 6) != 0)
++        return NULL;
++    p += 7;
++    uint32_t slen = rd_u32(p);
++    p += 4;
++    if (slen < 2 || (uint32_t)(end - p) < slen) return NULL;
++    int is_list = (slen >= 3 && p[1] == 's');
++    p += slen;
++    a->is_list = (uint8_t)is_list;
++    if (!is_list) {
++        while (p < end && *p == 0x00) p++;
++        if (end - p < 11 || *p != 0x10 || memcmp(p + 1, "value\0", 6) != 0)
++            return NULL;
++        p += 7;
++        a->v[0] = (int32_t)rd_u32(p);
++        a->n = 1;
++        p += 4;
++    } else {
++        if (end - p < 11 || *p != 0x04 || memcmp(p + 1, "value\0", 6) != 0)
++            return NULL;
++        p += 11;
++        while (p < end && *p == 0x10) {
++            p++;
++            size_t il;
++            if (!cstr_in(p, end, &il) || end - p < (ptrdiff_t)(il + 5))
++                return NULL;
++            char idx[16];
++            if (il < sizeof(idx)) {
++                memcpy(idx, p, il + 1);
++                int k = atoi(idx);
++                if (k >= 0 && k < ORKNN_ATTR_MAX_VALS) {
++                    a->v[k] = (int32_t)rd_u32(p + il + 1);
++                    if (k + 1 > a->n) a->n = (uint8_t)(k + 1);
++                }
++            }
++            p += il + 5;
++        }
++    }
++    while (p < end && *p == 0x00) p++;
++    return p;
++}
++
++static void decode_attrs(struct orknn_model *m, uint32_t op)
++{
++    if (!m->op_params || !m->op_param_len || op >= m->op_count) return;
++    uint32_t len = m->op_param_len[op];
++    const uint8_t *buf = m->op_params[op];
++    if (!buf || len < 4) return;
++    struct orknn_op_attr *attrs =
++        (struct orknn_op_attr *)m->op_attrs + op * ORKNN_ATTRS_PER_OP;
++    const uint8_t *p = buf + 4, *end = buf + len;
++    uint32_t n = 0;
++    while (p < end && n < ORKNN_ATTRS_PER_OP) {
++        const uint8_t *next = parse_attr(&attrs[n], p, end);
++        if (!next || next <= p) break;
++        p = next;
++        n++;
++    }
++    m->op_attr_count[op] = n;
++}
++
++static const struct orknn_op_attr *find_attr(struct orknn_model *m, uint32_t op,
++                                             const char *key)
++{
++    if (!m->op_attrs || !m->op_attr_count || op >= m->op_count) return NULL;
++    const struct orknn_op_attr *attrs =
++        (const struct orknn_op_attr *)m->op_attrs + op * ORKNN_ATTRS_PER_OP;
++    for (uint32_t i = 0; i < m->op_attr_count[op] && i < ORKNN_ATTRS_PER_OP; i++)
++        if (strcmp(attrs[i].key, key) == 0) return &attrs[i];
++    return NULL;
++}
++
++int orknn_op_attr_int(struct orknn_model *m, uint32_t op, const char *key,
++                      int def_val)
++{
++    const struct orknn_op_attr *a = find_attr(m, op, key);
++    if (!a || a->n < 1) return def_val;
++    return a->v[0];
++}
++
++int orknn_op_attr_list(struct orknn_model *m, uint32_t op, const char *key,
++                       int32_t *out, int max_n)
++{
++    const struct orknn_op_attr *a = find_attr(m, op, key);
++    if (!a) return 0;
++    int n = a->n;
++    if (n > max_n) n = max_n;
++    for (int i = 0; i < n; i++) out[i] = a->v[i];
++    return n;
++}
++
++/* ======================================================================
++ * Tensor access
++ * ====================================================================== */
++
++static int tensor_is_weight(struct orknn_model *m, uint32_t ti)
++{
++    return m->tensor_weight_blob && ti < m->tensor_count &&
++           m->tensor_weight_blob[ti] < m->wt_blob_count;
++}
++
++static uint8_t *tensor_base(struct orknn_context *ctx, uint32_t ti,
++                            uint32_t *size)
++{
++    struct orknn_model *m = &ctx->model;
++    if (ti >= m->tensor_count || !m->tensor_offsets) return NULL;
++    if (tensor_is_weight(m, ti) && m->wt_blob_offsets && ctx->weight_bo.map) {
++        uint32_t off = m->wt_blob_offsets[m->tensor_weight_blob[ti]] +
++                       m->tensor_offsets[ti];
++        if (off >= ctx->weight_bo.size) return NULL;
++        *size = ctx->weight_bo.size - off;
++        return (uint8_t *)ctx->weight_bo.map + off;
++    }
++    if (m->tensor_is_sg_output && m->tensor_is_sg_output[ti] &&
++        !ctx->unified_act && m->sg_output_tensor_idx && ctx->output_bos) {
++        for (uint32_t k = 0; k < m->n_outputs; k++) {
++            if (m->sg_output_tensor_idx[k] == ti && ctx->output_bos[k].map) {
++                *size = ctx->output_bos[k].size;
++                return (uint8_t *)ctx->output_bos[k].map;
++            }
++        }
++    }
++    /* A model input (or a view of one): the user data sits in that
++     * input's BO, not in the activation BO. */
++    if (!ctx->unified_act && ctx->input_bos) {
++        int k = orknn_input_index_of(m, ti);
++        if (k >= 0 && k < (int)m->n_inputs && ctx->input_bos[k].map) {
++            *size = ctx->input_bos[k].size;
++            return (uint8_t *)ctx->input_bos[k].map;
++        }
++    }
++    uint32_t off = m->tensor_offsets[ti];
++    if (!ctx->activation_bo.map || off >= ctx->activation_bo.size) return NULL;
++    *size = ctx->activation_bo.size - off;
++    return (uint8_t *)ctx->activation_bo.map + off;
++}
++
++/* DMA address of a tensor's storage (for the tensor-record pseudo task). */
++static int tensor_dma_addr(struct orknn_context *ctx, uint32_t ti, uint32_t *addr)
++{
++    struct orknn_model *m = &ctx->model;
++    if (tensor_is_weight(m, ti)) return -1;
++    if (m->tensor_is_sg_output && m->tensor_is_sg_output[ti] &&
++        !ctx->unified_act && m->sg_output_tensor_idx && ctx->output_bos) {
++        for (uint32_t k = 0; k < m->n_outputs; k++)
++            if (m->sg_output_tensor_idx[k] == ti) {
++                *addr = (uint32_t)ctx->output_bos[k].dma_addr;
++                return 0;
++            }
++    }
++    if (!ctx->unified_act && ctx->input_bos) {
++        int k = orknn_input_index_of(m, ti);
++        if (k >= 0 && k < (int)m->n_inputs) {
++            *addr = (uint32_t)ctx->input_bos[k].dma_addr;
++            return 0;
++        }
++    }
++    *addr = (uint32_t)ctx->activation_bo.dma_addr + m->tensor_offsets[ti];
++    return 0;
++}
++
++/* Channels per atom: the native dims' C2 entry for NC1HWC2 tensors. */
++static uint32_t tensor_c2(struct orknn_model *m, uint32_t ti)
++{
++    if (m->tensor_native_n && m->tensor_native_n[ti] == 5) {
++        uint32_t c2 = m->tensor_native[ti * 6 + 4];
++        if (c2 == 3 || c2 == 8 || c2 == 16) return c2;
++    }
++    return 8;
++}
++
++static int tensor_format(struct orknn_context *ctx, uint32_t ti)
++{
++    struct orknn_model *m = &ctx->model;
++    if (!m->tensor_native_n || ti >= m->tensor_count) return TF_NC1HWC2;
++    if (tensor_is_weight(m, ti)) {
++        uint8_t dt = m->tensor_dtype ? m->tensor_dtype[ti] : 10;
++        if (dt == 1) return TF_FP32;
++        if (m->tensor_native_n[ti] == 5) {
++            uint32_t c2 = m->tensor_native[ti * 6 + 4];
++            if (c2 == 3 || c2 == 8 || c2 == 16) return TF_NC1HWC2;
++        }
++        return TF_FP16;
++    }
++    /* A 3-D native shape is the channel-planar layout the INT16-reformat
++     * tasks of the final Reshape produce (model outputs). */
++    if (m->tensor_native_n[ti] == 3) return TF_PLANAR;
++    return TF_NC1HWC2;
++}
++
++static float g_f16_to_f32[65536];
++static int g_f16_lut_ready = 0;
++
++__attribute__((constructor))
++static void init_f16_lut(void)
++{
++    if (g_f16_lut_ready) return;
++    for (uint32_t i = 0; i < 65536; i++) {
++        uint16_t bits = (uint16_t)i;
++        __fp16 hp;
++        memcpy(&hp, &bits, 2);
++        g_f16_to_f32[i] = (float)hp;
++    }
++    g_f16_lut_ready = 1;
++}
++
++static inline float fast_expf(float x)
++{
++    if (x < -87.0f) return 0.0f;
++    if (x > 88.0f) return 1.65163625e38f;
++    float t = x * 1.4426950408889634f;
++    int32_t k = (int32_t)(t >= 0.0f ? (t + 0.5f) : (t - 0.5f));
++    float f = x - (float)k * 0.6931471805599453f;
++    float p = 1.0f + f * (1.0f + f * (0.5f + f * (0.16666667f +
++              f * (0.041666668f + f * 0.008333334f))));
++    union { uint32_t u; float f; } s = { .u = (uint32_t)(k + 127) << 23 };
++    return p * s.f;
++}
++
++const float *orknn_f16_to_f32_lut(void)
++{
++    init_f16_lut();
++    return g_f16_to_f32;
++}
++
++static inline uint16_t f32_to_f16_bits(float v)
++{
++    uint32_t u;
++    memcpy(&u, &v, 4);
++    uint32_t sign = (u >> 16) & 0x8000u;
++    int32_t exp = (int32_t)((u >> 23) & 0xffu) - 127 + 15;
++    uint32_t man = u & 0x7fffffu;
++    if (exp <= 0) {
++        if (exp < -10) return (uint16_t)sign;
++        man = (man | 0x800000u) >> (1 - exp);
++        return (uint16_t)(sign | ((man + 0x1000u) >> 13));
++    }
++    if (exp >= 31) {
++        if (exp == 128 + 15 && man) return (uint16_t)(sign | 0x7e00u);
++        return (uint16_t)(sign | 0x7c00u);
++    }
++    uint32_t h = (uint32_t)(exp << 10) | (man >> 13);
++    if (man & 0x1000u) h++;
++    return (uint16_t)(sign | h);
++}
++
++static uint64_t tensor_elems(const uint32_t d[4])
++{
++    return (uint64_t)d[0] * d[1] * d[2] * d[3];
++}
++
++static uint64_t tensor_byte_size(struct orknn_context *ctx, uint32_t ti,
++                                 const uint32_t d[4])
++{
++    struct orknn_model *m = &ctx->model;
++    int fmt = tensor_format(ctx, ti);
++    if (fmt == TF_NC1HWC2) {
++        uint32_t c2 = tensor_c2(m, ti);
++        uint32_t c1 = (d[1] + c2 - 1) / c2;
++        return (uint64_t)d[0] * c1 * d[2] * d[3] * c2 * 2;
++    }
++    return tensor_elems(d) * (fmt == TF_FP32 ? 4 : 2);
++}
++
++static void sync_tensor_range(struct orknn_context *ctx, uint32_t ti,
++                              uint32_t flags)
++{
++    struct orknn_model *m = &ctx->model;
++    if (ti >= m->tensor_count || tensor_is_weight(m, ti)) return;
++    if (!ctx->activation_bo.map || !m->tensor_dims) return;
++    uint32_t avail = 0;
++    uint8_t *base = tensor_base(ctx, ti, &avail);
++    if (!base) return;
++    uint8_t *act = (uint8_t *)ctx->activation_bo.map;
++    if (base >= act && base < act + ctx->activation_bo.size) {
++        uint64_t off = (uint64_t)(base - act);
++        uint64_t sz = tensor_byte_size(ctx, ti, m->tensor_dims + ti * 4);
++        if (sz > 0)
++            orknn_bo_sync_range(ctx->npu_fd, &ctx->activation_bo, off, sz, flags);
++    }
++}
++
++/* Load tensor `ti` into a float array in logical [N, C, H, W] order. */
++static float *tensor_load(struct orknn_context *ctx, uint32_t ti,
++                          const uint32_t d[4], char **err)
++{
++    struct orknn_model *m = &ctx->model;
++    uint32_t avail = 0;
++    uint8_t *base = tensor_base(ctx, ti, &avail);
++    if (!base) {
++        if (err) *err = "no storage";
++        return NULL;
++    }
++    init_f16_lut();
++    int fmt = tensor_format(ctx, ti);
++    uint64_t n = tensor_elems(d);
++    uint64_t need = tensor_byte_size(ctx, ti, d);
++    if (need > avail || need == 0 || n == 0) {
++        if (err) *err = "storage too small";
++        return NULL;
++    }
++    float *out = malloc(n * sizeof(float));
++    if (!out) {
++        if (err) *err = "out of memory";
++        return NULL;
++    }
++    if (fmt != TF_NC1HWC2) {
++        if (fmt == TF_FP32) {
++            memcpy(out, base, n * sizeof(float));
++        } else {
++            const uint16_t *src16 = (const uint16_t *)base;
++            for (uint64_t i = 0; i < n; i++)
++                out[i] = g_f16_to_f32[src16[i]];
++        }
++        return out;
++    }
++    uint32_t c2 = tensor_c2(m, ti);
++    uint32_t c1 = (d[1] + c2 - 1) / c2;
++    uint64_t hw_n = (uint64_t)d[2] * d[3];
++    for (uint32_t nn = 0; nn < d[0]; nn++) {
++        for (uint32_t g = 0; g < c1; g++) {
++            uint32_t cb = g * c2;
++            uint32_t lanes = cb + c2 <= d[1] ? c2 : d[1] - cb;
++            const uint16_t *src16 = (const uint16_t *)(base +
++                ((uint64_t)(nn * c1 + g) * hw_n) * c2 * 2);
++            float *dst0 = out + (uint64_t)(nn * d[1] + cb) * hw_n;
++            if (lanes == 8 && c2 == 8) {
++                float *p0 = dst0, *p1 = dst0 + hw_n, *p2 = dst0 + 2 * hw_n,
++                      *p3 = dst0 + 3 * hw_n, *p4 = dst0 + 4 * hw_n,
++                      *p5 = dst0 + 5 * hw_n, *p6 = dst0 + 6 * hw_n,
++                      *p7 = dst0 + 7 * hw_n;
++                for (uint64_t hw = 0; hw < hw_n; hw++, src16 += 8) {
++                    p0[hw] = g_f16_to_f32[src16[0]];
++                    p1[hw] = g_f16_to_f32[src16[1]];
++                    p2[hw] = g_f16_to_f32[src16[2]];
++                    p3[hw] = g_f16_to_f32[src16[3]];
++                    p4[hw] = g_f16_to_f32[src16[4]];
++                    p5[hw] = g_f16_to_f32[src16[5]];
++                    p6[hw] = g_f16_to_f32[src16[6]];
++                    p7[hw] = g_f16_to_f32[src16[7]];
++                }
++            } else {
++                for (uint64_t hw = 0; hw < hw_n; hw++, src16 += c2)
++                    for (uint32_t l = 0; l < lanes; l++)
++                        dst0[(uint64_t)l * hw_n + hw] = g_f16_to_f32[src16[l]];
++            }
++        }
++    }
++    return out;
++}
++
++/* Store a float array in logical [N, C, H, W] order into tensor `ti`. */
++static int tensor_store(struct orknn_context *ctx, uint32_t ti,
++                        const float *src, const uint32_t d[4], char **err)
++{
++    struct orknn_model *m = &ctx->model;
++    uint32_t avail = 0;
++    uint8_t *base = tensor_base(ctx, ti, &avail);
++    if (!base) {
++        *err = "no storage";
++        return -1;
++    }
++    int fmt = tensor_format(ctx, ti);
++    uint64_t n = tensor_elems(d);
++    uint32_t c2 = tensor_c2(m, ti);
++    uint32_t c1 = (d[1] + c2 - 1) / c2;
++    uint64_t need = (fmt == TF_NC1HWC2)
++        ? (uint64_t)d[0] * c1 * d[2] * d[3] * c2 * 2
++        : n * 2;
++    if (need > avail || need == 0 || n == 0) {
++        *err = "storage too small";
++        return -1;
++    }
++    if (fmt != TF_NC1HWC2) {
++        uint16_t *dst16 = (uint16_t *)base;
++        for (uint64_t i = 0; i < n; i++)
++            dst16[i] = f32_to_f16_bits(src[i]);
++        return 0;
++    }
++    uint64_t hw_n = (uint64_t)d[2] * d[3];
++    for (uint32_t nn = 0; nn < d[0]; nn++) {
++        for (uint32_t g = 0; g < c1; g++) {
++            uint32_t cb = g * c2;
++            uint32_t lanes = cb + c2 <= d[1] ? c2 : d[1] - cb;
++            uint16_t *dst16 = (uint16_t *)(base +
++                ((uint64_t)(nn * c1 + g) * hw_n) * c2 * 2);
++            const float *src0 = src + (uint64_t)(nn * d[1] + cb) * hw_n;
++            if (lanes == 8 && c2 == 8) {
++                const float *p0 = src0, *p1 = src0 + hw_n, *p2 = src0 + 2 * hw_n,
++                            *p3 = src0 + 3 * hw_n, *p4 = src0 + 4 * hw_n,
++                            *p5 = src0 + 5 * hw_n, *p6 = src0 + 6 * hw_n,
++                            *p7 = src0 + 7 * hw_n;
++                for (uint64_t hw = 0; hw < hw_n; hw++, dst16 += 8) {
++                    dst16[0] = f32_to_f16_bits(p0[hw]);
++                    dst16[1] = f32_to_f16_bits(p1[hw]);
++                    dst16[2] = f32_to_f16_bits(p2[hw]);
++                    dst16[3] = f32_to_f16_bits(p3[hw]);
++                    dst16[4] = f32_to_f16_bits(p4[hw]);
++                    dst16[5] = f32_to_f16_bits(p5[hw]);
++                    dst16[6] = f32_to_f16_bits(p6[hw]);
++                    dst16[7] = f32_to_f16_bits(p7[hw]);
++                }
++            } else {
++                for (uint64_t hw = 0; hw < hw_n; hw++, dst16 += c2) {
++                    for (uint32_t l = 0; l < lanes; l++)
++                        dst16[l] = f32_to_f16_bits(src0[(uint64_t)l * hw_n + hw]);
++                    for (uint32_t l = lanes; l < c2; l++)
++                        dst16[l] = 0;
++                }
++            }
++        }
++    }
++    return 0;
++}
++
++/* ======================================================================
++ * Operators
++ * ====================================================================== */
++
++static int type_is_reshape(const char *t)
++{
++    return strcmp(t, "Reshape") == 0 || strcmp(t, "Flatten") == 0 ||
++           strcmp(t, "Squeeze") == 0 || strcmp(t, "Unsqueeze") == 0;
++}
++
++static int type_is_softmax(const char *t)
++{
++    return strncmp(t, "exSoftmax", 9) == 0 || strcmp(t, "Softmax") == 0;
++}
++
++static int type_is_unary(const char *t)
++{
++    return strcmp(t, "Sigmoid") == 0 || strcmp(t, "Exp") == 0 ||
++           strcmp(t, "Relu") == 0 || strcmp(t, "ReLU") == 0 ||
++           strcmp(t, "Neg") == 0;
++}
++
++static int type_is_binary(const char *t)
++{
++    return strcmp(t, "Sub") == 0 || strcmp(t, "Add") == 0 ||
++           strcmp(t, "Mul") == 0 || strcmp(t, "Div") == 0 ||
++           strcmp(t, "Max") == 0 || strcmp(t, "Min") == 0;
++}
++
++/* "Conv", "ConvRelu", "ConvExSwish", ...: every type that starts with
++ * "Conv" (but not "ConvTranspose" etc., which carry a stride attribute). */
++static int type_is_pointwise_conv(const char *t)
++{
++    return strncmp(t, "Conv", 4) == 0 && strstr(t, "Transpose") == NULL &&
++           strstr(t, "Depth") == NULL;
++}
++
++/* Raw uint16_t load/store for layout-only ops (Reshape/Transpose/Split/Concat)
++ * when tensors are FP16 — zero FP16<->FP32 conversion, bit-exact, 2x smaller. */
++static uint16_t *tensor_load_u16(struct orknn_context *ctx, uint32_t ti,
++                                 const uint32_t d[4], char **err)
++{
++    struct orknn_model *m = &ctx->model;
++    int fmt = tensor_format(ctx, ti);
++    if (fmt == TF_FP32) return NULL;
++    uint32_t avail = 0;
++    uint8_t *base = tensor_base(ctx, ti, &avail);
++    if (!base) {
++        if (err) *err = "no storage";
++        return NULL;
++    }
++    uint64_t n = tensor_elems(d);
++    uint64_t need = tensor_byte_size(ctx, ti, d);
++    if (need > avail || need == 0 || n == 0) {
++        if (err) *err = "storage too small";
++        return NULL;
++    }
++    uint16_t *out = malloc(n * sizeof(uint16_t));
++    if (!out) {
++        if (err) *err = "out of memory";
++        return NULL;
++    }
++    if (fmt != TF_NC1HWC2) {
++        memcpy(out, base, n * sizeof(uint16_t));
++        return out;
++    }
++    uint32_t c2 = tensor_c2(m, ti);
++    uint32_t c1 = (d[1] + c2 - 1) / c2;
++    uint64_t hw_n = (uint64_t)d[2] * d[3];
++    for (uint32_t nn = 0; nn < d[0]; nn++) {
++        for (uint32_t g = 0; g < c1; g++) {
++            uint32_t cb = g * c2;
++            uint32_t lanes = cb + c2 <= d[1] ? c2 : d[1] - cb;
++            const uint16_t *src16 = (const uint16_t *)(base +
++                ((uint64_t)(nn * c1 + g) * hw_n) * c2 * 2);
++            uint16_t *dst0 = out + (uint64_t)(nn * d[1] + cb) * hw_n;
++            if (lanes == 8 && c2 == 8) {
++                uint16_t *p0 = dst0, *p1 = dst0 + hw_n, *p2 = dst0 + 2 * hw_n,
++                         *p3 = dst0 + 3 * hw_n, *p4 = dst0 + 4 * hw_n,
++                         *p5 = dst0 + 5 * hw_n, *p6 = dst0 + 6 * hw_n,
++                         *p7 = dst0 + 7 * hw_n;
++                for (uint64_t hw = 0; hw < hw_n; hw++, src16 += 8) {
++                    p0[hw] = src16[0]; p1[hw] = src16[1];
++                    p2[hw] = src16[2]; p3[hw] = src16[3];
++                    p4[hw] = src16[4]; p5[hw] = src16[5];
++                    p6[hw] = src16[6]; p7[hw] = src16[7];
++                }
++            } else {
++                for (uint64_t hw = 0; hw < hw_n; hw++, src16 += c2)
++                    for (uint32_t l = 0; l < lanes; l++)
++                        dst0[(uint64_t)l * hw_n + hw] = src16[l];
++            }
++        }
++    }
++    return out;
++}
++
++static int tensor_store_u16(struct orknn_context *ctx, uint32_t ti,
++                            const uint16_t *src, const uint32_t d[4], char **err)
++{
++    struct orknn_model *m = &ctx->model;
++    uint32_t avail = 0;
++    uint8_t *base = tensor_base(ctx, ti, &avail);
++    if (!base) {
++        *err = "no storage";
++        return -1;
++    }
++    int fmt = tensor_format(ctx, ti);
++    uint64_t n = tensor_elems(d);
++    uint32_t c2 = tensor_c2(m, ti);
++    uint32_t c1 = (d[1] + c2 - 1) / c2;
++    uint64_t need = (fmt == TF_NC1HWC2)
++        ? (uint64_t)d[0] * c1 * d[2] * d[3] * c2 * 2
++        : n * 2;
++    if (need > avail || need == 0 || n == 0) {
++        *err = "storage too small";
++        return -1;
++    }
++    if (fmt != TF_NC1HWC2) {
++        memcpy(base, src, n * 2);
++        return 0;
++    }
++    uint64_t hw_n = (uint64_t)d[2] * d[3];
++    for (uint32_t nn = 0; nn < d[0]; nn++) {
++        for (uint32_t g = 0; g < c1; g++) {
++            uint32_t cb = g * c2;
++            uint32_t lanes = cb + c2 <= d[1] ? c2 : d[1] - cb;
++            uint16_t *dst16 = (uint16_t *)(base +
++                ((uint64_t)(nn * c1 + g) * hw_n) * c2 * 2);
++            const uint16_t *src0 = src + (uint64_t)(nn * d[1] + cb) * hw_n;
++            if (lanes == 8 && c2 == 8) {
++                const uint16_t *p0 = src0, *p1 = src0 + hw_n, *p2 = src0 + 2 * hw_n,
++                               *p3 = src0 + 3 * hw_n, *p4 = src0 + 4 * hw_n,
++                               *p5 = src0 + 5 * hw_n, *p6 = src0 + 6 * hw_n,
++                               *p7 = src0 + 7 * hw_n;
++                for (uint64_t hw = 0; hw < hw_n; hw++, dst16 += 8) {
++                    dst16[0] = p0[hw]; dst16[1] = p1[hw];
++                    dst16[2] = p2[hw]; dst16[3] = p3[hw];
++                    dst16[4] = p4[hw]; dst16[5] = p5[hw];
++                    dst16[6] = p6[hw]; dst16[7] = p7[hw];
++                }
++            } else {
++                for (uint64_t hw = 0; hw < hw_n; hw++, dst16 += c2) {
++                    for (uint32_t l = 0; l < lanes; l++)
++                        dst16[l] = src0[(uint64_t)l * hw_n + hw];
++                    for (uint32_t l = lanes; l < c2; l++)
++                        dst16[l] = 0;
++                }
++            }
++        }
++    }
++    return 0;
++}
++
++static int run_reshape(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const uint32_t *di = m->tensor_dims + oi->input_tensors[0] * 4;
++    const uint32_t *do_ = m->tensor_dims + oi->output_tensors[0] * 4;
++    if (tensor_elems(di) != tensor_elems(do_)) {
++        orknn_log(0, "cpu: op %u Reshape element count mismatch", op);
++        return -1;
++    }
++    char *err = NULL;
++    if (tensor_format(ctx, oi->input_tensors[0]) != TF_FP32) {
++        uint16_t *buf = tensor_load_u16(ctx, oi->input_tensors[0], di, &err);
++        if (!buf) {
++            orknn_log(0, "cpu: op %u Reshape load failed: %s", op, err);
++            return -1;
++        }
++        int ret = tensor_store_u16(ctx, oi->output_tensors[0], buf, do_, &err);
++        if (ret)
++            orknn_log(0, "cpu: op %u Reshape store failed: %s", op, err);
++        free(buf);
++        return ret;
++    }
++    float *buf = tensor_load(ctx, oi->input_tensors[0], di, &err);
++    if (!buf) {
++        orknn_log(0, "cpu: op %u Reshape load failed: %s", op, err);
++        return -1;
++    }
++    int ret = tensor_store(ctx, oi->output_tensors[0], buf, do_, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u Reshape store failed: %s", op, err);
++    free(buf);
++    return ret;
++}
++
++static int run_transpose(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const uint32_t *di = m->tensor_dims + oi->input_tensors[0] * 4;
++    int32_t perm[4] = {0, 1, 2, 3};
++    int np = orknn_op_attr_list(m, op, "perm", perm, 4);
++    if (np < 4)
++        orknn_log(1, "cpu: op %u Transpose has %d perm entries, rest identity",
++                  op, np);
++    uint32_t do_[4];
++    int p_eff[4];
++    for (int k = 0; k < 4; k++) {
++        int p = perm[k];
++        if (p < 0 || p > 3) p = k;
++        p_eff[k] = p;
++        do_[k] = di[p];
++    }
++    /* The declared output dims must match the permuted input dims. */
++    const uint32_t *decl = m->tensor_dims + oi->output_tensors[0] * 4;
++    if (memcmp(decl, do_, sizeof(do_)) != 0)
++        orknn_log(1, "cpu: op %u Transpose declared dims %u%u%u%u differ from "
++                     "permuted %u%u%u%u", op, decl[0], decl[1], decl[2], decl[3],
++                  do_[0], do_[1], do_[2], do_[3]);
++
++    /* Output element strides indexed by input axis */
++    uint64_t ostr[4];
++    ostr[3] = 1;
++    ostr[2] = do_[3];
++    ostr[1] = (uint64_t)do_[2] * do_[3];
++    ostr[0] = (uint64_t)do_[1] * do_[2] * do_[3];
++    uint64_t step[4] = {0, 0, 0, 0};
++    for (int k = 0; k < 4; k++)
++        step[p_eff[k]] = ostr[k];
++
++    char *err = NULL;
++    uint64_t n = tensor_elems(di);
++    if (tensor_format(ctx, oi->input_tensors[0]) != TF_FP32) {
++        uint16_t *in = tensor_load_u16(ctx, oi->input_tensors[0], di, &err);
++        if (!in) {
++            orknn_log(0, "cpu: op %u Transpose load failed: %s", op, err);
++            return -1;
++        }
++        uint16_t *out = malloc((n ? n : 1) * sizeof(uint16_t));
++        if (!out) {
++            orknn_log(0, "cpu: op %u Transpose out of memory", op);
++            free(in);
++            return -1;
++        }
++        uint64_t s0 = step[0], s1 = step[1], s2 = step[2], s3 = step[3];
++        uint32_t d0 = di[0], d1 = di[1], d2 = di[2], d3 = di[3];
++        const uint16_t *sp = in;
++        for (uint32_t i0 = 0; i0 < d0; i0++) {
++            uint64_t o0 = i0 * s0;
++            for (uint32_t i1 = 0; i1 < d1; i1++) {
++                uint64_t o1 = o0 + i1 * s1;
++                for (uint32_t i2 = 0; i2 < d2; i2++) {
++                    uint64_t o2 = o1 + i2 * s2;
++                    if (s3 == 1) {
++                        memcpy(out + o2, sp, d3 * sizeof(uint16_t));
++                        sp += d3;
++                    } else {
++                        for (uint32_t i3 = 0; i3 < d3; i3++)
++                            out[o2 + i3 * s3] = *sp++;
++                    }
++                }
++            }
++        }
++        int ret = tensor_store_u16(ctx, oi->output_tensors[0], out, do_, &err);
++        if (ret)
++            orknn_log(0, "cpu: op %u Transpose store failed: %s", op, err);
++        free(in);
++        free(out);
++        return ret;
++    }
++
++    float *in = tensor_load(ctx, oi->input_tensors[0], di, &err);
++    if (!in) {
++        orknn_log(0, "cpu: op %u Transpose load failed: %s", op, err);
++        return -1;
++    }
++    float *out = malloc((n ? n : 1) * sizeof(float));
++    if (!out) {
++        orknn_log(0, "cpu: op %u Transpose out of memory", op);
++        free(in);
++        return -1;
++    }
++    uint64_t s0 = step[0], s1 = step[1], s2 = step[2], s3 = step[3];
++    uint32_t d0 = di[0], d1 = di[1], d2 = di[2], d3 = di[3];
++    const float *sp = in;
++    for (uint32_t i0 = 0; i0 < d0; i0++) {
++        uint64_t o0 = i0 * s0;
++        for (uint32_t i1 = 0; i1 < d1; i1++) {
++            uint64_t o1 = o0 + i1 * s1;
++            for (uint32_t i2 = 0; i2 < d2; i2++) {
++                uint64_t o2 = o1 + i2 * s2;
++                for (uint32_t i3 = 0; i3 < d3; i3++)
++                    out[o2 + i3 * s3] = *sp++;
++            }
++        }
++    }
++    int ret = tensor_store(ctx, oi->output_tensors[0], out, do_, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u Transpose store failed: %s", op, err);
++    free(in);
++    free(out);
++    return ret;
++}
++
++static int run_softmax(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const uint32_t *di = m->tensor_dims + oi->input_tensors[0] * 4;
++    int axis = orknn_op_attr_int(m, op, "axis", 1);
++    if (axis < 0 || axis > 3) axis = 1;
++    uint32_t outer = 1, inner = 1;
++    for (int k = 0; k < axis; k++) outer *= di[k];
++    for (int k = axis + 1; k < 4; k++) inner *= di[k];
++    uint32_t count = di[axis];
++
++    char *err = NULL;
++    float *buf = tensor_load(ctx, oi->input_tensors[0], di, &err);
++    if (!buf) {
++        orknn_log(0, "cpu: op %u Softmax load failed: %s", op, err);
++        return -1;
++    }
++    if (inner == 1) {
++        for (uint32_t o = 0; o < outer; o++) {
++            float *v = buf + (uint64_t)o * count;
++            float mx = v[0];
++            for (uint32_t c = 1; c < count; c++)
++                if (v[c] > mx) mx = v[c];
++            float sum = 0.f;
++            for (uint32_t c = 0; c < count; c++) {
++                float e = fast_expf(v[c] - mx);
++                v[c] = e;
++                sum += e;
++            }
++            float inv = 1.f / sum;
++            for (uint32_t c = 0; c < count; c++)
++                v[c] *= inv;
++        }
++    } else {
++        for (uint32_t o = 0; o < outer; o++)
++            for (uint32_t i = 0; i < inner; i++) {
++                float *v = buf + (uint64_t)o * count * inner + i;
++                float mx = v[0];
++                for (uint32_t c = 1; c < count; c++)
++                    if (v[(uint64_t)c * inner] > mx) mx = v[(uint64_t)c * inner];
++                float sum = 0.f;
++                for (uint32_t c = 0; c < count; c++) {
++                    float e = fast_expf(v[(uint64_t)c * inner] - mx);
++                    v[(uint64_t)c * inner] = e;
++                    sum += e;
++                }
++                float inv = 1.f / sum;
++                for (uint32_t c = 0; c < count; c++)
++                    v[(uint64_t)c * inner] *= inv;
++            }
++    }
++    int ret = tensor_store(ctx, oi->output_tensors[0], buf, di, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u Softmax store failed: %s", op, err);
++    free(buf);
++    return ret;
++}
++
++/* Split along one axis; the per-output sizes come from the output dims. */
++static int run_split(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const uint32_t *di = m->tensor_dims + oi->input_tensors[0] * 4;
++    int axis = m->op_attr8 ? m->op_attr8[op] : orknn_op_attr_int(m, op, "axis", 1);
++    if (axis < 0 || axis > 3) axis = 1;
++    uint32_t outer = 1, inner = 1;
++    for (int k = 0; k < axis; k++) outer *= di[k];
++    for (int k = axis + 1; k < 4; k++) inner *= di[k];
++
++    char *err = NULL;
++    if (tensor_format(ctx, oi->input_tensors[0]) != TF_FP32) {
++        uint16_t *in = tensor_load_u16(ctx, oi->input_tensors[0], di, &err);
++        if (!in) {
++            orknn_log(0, "cpu: op %u Split load failed: %s", op, err);
++            return -1;
++        }
++        int ret = 0;
++        uint32_t at = 0;
++        for (uint32_t k = 0; k < oi->output_count && !ret; k++) {
++            const uint32_t *dk = m->tensor_dims + oi->output_tensors[k] * 4;
++            uint32_t len = dk[axis];
++            uint64_t n = tensor_elems(dk);
++            uint16_t *part = malloc((n ? n : 1) * sizeof(uint16_t));
++            if (!part) {
++                ret = -1;
++                break;
++            }
++            for (uint32_t o = 0; o < outer; o++)
++                memcpy(part + (uint64_t)o * len * inner,
++                       in + ((uint64_t)o * di[axis] + at) * inner,
++                       (uint64_t)len * inner * sizeof(uint16_t));
++            ret = tensor_store_u16(ctx, oi->output_tensors[k], part, dk, &err);
++            if (ret)
++                orknn_log(0, "cpu: op %u Split store %u failed: %s", op, k, err);
++            free(part);
++            at += len;
++        }
++        free(in);
++        return ret;
++    }
++    float *in = tensor_load(ctx, oi->input_tensors[0], di, &err);
++    if (!in) {
++        orknn_log(0, "cpu: op %u Split load failed: %s", op, err);
++        return -1;
++    }
++    int ret = 0;
++    uint32_t at = 0;
++    for (uint32_t k = 0; k < oi->output_count && !ret; k++) {
++        const uint32_t *dk = m->tensor_dims + oi->output_tensors[k] * 4;
++        uint32_t len = dk[axis];
++        uint64_t n = tensor_elems(dk);
++        float *part = malloc((n ? n : 1) * sizeof(float));
++        if (!part) {
++            ret = -1;
++            break;
++        }
++        for (uint32_t o = 0; o < outer; o++)
++            for (uint32_t c = 0; c < len; c++)
++                memcpy(part + ((uint64_t)o * len + c) * inner,
++                       in + ((uint64_t)o * di[axis] + at + c) * inner,
++                       inner * sizeof(float));
++        ret = tensor_store(ctx, oi->output_tensors[k], part, dk, &err);
++        if (ret)
++            orknn_log(0, "cpu: op %u Split store %u failed: %s", op, k, err);
++        free(part);
++        at += len;
++    }
++    free(in);
++    return ret;
++}
++
++static inline float apply_bin(int kind, float x, float y)
++{
++    switch (kind) {
++    case 0: return x - y;
++    case 1: return x + y;
++    case 2: return x * y;
++    case 3: return y != 0.0f ? x / y : 0.0f;
++    case 4: return x > y ? x : y;
++    default: return x < y ? x : y;
++    }
++}
++
++/* Direct NC1HWC2 fast path for binary ops (no malloc, no NCHW transpose):
++ * handles identical shape, scalar, and per-channel [1,C,1,1] broadcast.
++ * Returns 1 if handled, 0 to fall back to generic path, -1 on error. */
++static int run_binary_nc1hwc2_fast(struct orknn_context *ctx,
++                                   uint32_t t0, const uint32_t d0[4],
++                                   uint32_t t1, const uint32_t d1[4],
++                                   uint32_t to, const uint32_t do_[4],
++                                   int kind)
++{
++    struct orknn_model *m = &ctx->model;
++    if (tensor_format(ctx, t0) != TF_NC1HWC2 ||
++        tensor_format(ctx, to) != TF_NC1HWC2)
++        return 0;
++    if (memcmp(d0, do_, 16) != 0)
++        return 0;
++    if (tensor_c2(m, t0) != 8 || tensor_c2(m, to) != 8)
++        return 0;
++
++    int same_shape = (memcmp(d1, d0, 16) == 0 &&
++                      tensor_format(ctx, t1) == TF_NC1HWC2 &&
++                      tensor_c2(m, t1) == 8);
++    int b_scalar = (tensor_elems(d1) == 1);
++    int b_per_ch = (!same_shape && !b_scalar &&
++                    d1[0] == 1 && d1[1] == d0[1] && d1[2] == 1 && d1[3] == 1);
++    if (!same_shape && !b_scalar && !b_per_ch)
++        return 0;
++
++    uint32_t av0 = 0, avo = 0;
++    uint8_t *b0 = tensor_base(ctx, t0, &av0);
++    uint8_t *bo = tensor_base(ctx, to, &avo);
++    uint64_t need = tensor_byte_size(ctx, t0, d0);
++    if (!b0 || !bo || need == 0 || need > av0 || need > avo)
++        return 0;
++
++    init_f16_lut();
++    uint32_t c1 = (d0[1] + 7) / 8;
++    uint64_t hw_n = (uint64_t)d0[2] * d0[3];
++    const uint16_t *a16 = (const uint16_t *)b0;
++    uint16_t *o16 = (uint16_t *)bo;
++
++    if (same_shape) {
++        uint32_t av1 = 0;
++        uint8_t *b1 = tensor_base(ctx, t1, &av1);
++        if (!b1 || need > av1) return 0;
++        const uint16_t *y16 = (const uint16_t *)b1;
++        uint64_t n16 = need / 2;
++        if (kind == 1) {
++            for (uint64_t i = 0; i < n16; i++)
++                o16[i] = f32_to_f16_bits(g_f16_to_f32[a16[i]] + g_f16_to_f32[y16[i]]);
++        } else if (kind == 2) {
++            for (uint64_t i = 0; i < n16; i++)
++                o16[i] = f32_to_f16_bits(g_f16_to_f32[a16[i]] * g_f16_to_f32[y16[i]]);
++        } else {
++            for (uint64_t i = 0; i < n16; i++)
++                o16[i] = f32_to_f16_bits(apply_bin(kind, g_f16_to_f32[a16[i]], g_f16_to_f32[y16[i]]));
++        }
++        if (d0[1] & 7) {
++            uint32_t last_lanes = d0[1] & 7;
++            for (uint32_t nn = 0; nn < d0[0]; nn++) {
++                uint16_t *pz = o16 + ((uint64_t)(nn * c1 + (c1 - 1)) * hw_n) * 8;
++                for (uint64_t hw = 0; hw < hw_n; hw++, pz += 8)
++                    for (uint32_t l = last_lanes; l < 8; l++) pz[l] = 0;
++            }
++        }
++        return 1;
++    }
++
++    char *err = NULL;
++    float *bv = tensor_load(ctx, t1, d1, &err);
++    if (!bv) return -1;
++
++    if (b_scalar) {
++        float y = bv[0];
++        uint64_t n16 = need / 2;
++        if (kind == 1) {
++            for (uint64_t i = 0; i < n16; i++)
++                o16[i] = f32_to_f16_bits(g_f16_to_f32[a16[i]] + y);
++        } else if (kind == 2) {
++            for (uint64_t i = 0; i < n16; i++)
++                o16[i] = f32_to_f16_bits(g_f16_to_f32[a16[i]] * y);
++        } else {
++            for (uint64_t i = 0; i < n16; i++)
++                o16[i] = f32_to_f16_bits(apply_bin(kind, g_f16_to_f32[a16[i]], y));
++        }
++        if (d0[1] & 7) {
++            uint32_t last_lanes = d0[1] & 7;
++            for (uint32_t nn = 0; nn < d0[0]; nn++) {
++                uint16_t *pz = o16 + ((uint64_t)(nn * c1 + (c1 - 1)) * hw_n) * 8;
++                for (uint64_t hw = 0; hw < hw_n; hw++, pz += 8)
++                    for (uint32_t l = last_lanes; l < 8; l++) pz[l] = 0;
++            }
++        }
++        free(bv);
++        return 1;
++    }
++
++    /* Per-channel broadcast: [1, C, 1, 1] across all [N, H, W] atoms */
++    for (uint32_t nn = 0; nn < d0[0]; nn++) {
++        for (uint32_t g = 0; g < c1; g++) {
++            uint32_t cb = g * 8;
++            uint32_t lanes = cb + 8 <= d0[1] ? 8 : d0[1] - cb;
++            float y[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++            for (uint32_t l = 0; l < lanes; l++) y[l] = bv[cb + l];
++            const uint16_t *pa = a16 + ((uint64_t)(nn * c1 + g) * hw_n) * 8;
++            uint16_t *po = o16 + ((uint64_t)(nn * c1 + g) * hw_n) * 8;
++            if (kind == 1) {
++                for (uint64_t hw = 0; hw < hw_n; hw++, pa += 8, po += 8) {
++                    po[0] = f32_to_f16_bits(g_f16_to_f32[pa[0]] + y[0]);
++                    po[1] = f32_to_f16_bits(g_f16_to_f32[pa[1]] + y[1]);
++                    po[2] = f32_to_f16_bits(g_f16_to_f32[pa[2]] + y[2]);
++                    po[3] = f32_to_f16_bits(g_f16_to_f32[pa[3]] + y[3]);
++                    po[4] = f32_to_f16_bits(g_f16_to_f32[pa[4]] + y[4]);
++                    po[5] = f32_to_f16_bits(g_f16_to_f32[pa[5]] + y[5]);
++                    po[6] = f32_to_f16_bits(g_f16_to_f32[pa[6]] + y[6]);
++                    po[7] = f32_to_f16_bits(g_f16_to_f32[pa[7]] + y[7]);
++                }
++            } else if (kind == 2) {
++                for (uint64_t hw = 0; hw < hw_n; hw++, pa += 8, po += 8) {
++                    po[0] = f32_to_f16_bits(g_f16_to_f32[pa[0]] * y[0]);
++                    po[1] = f32_to_f16_bits(g_f16_to_f32[pa[1]] * y[1]);
++                    po[2] = f32_to_f16_bits(g_f16_to_f32[pa[2]] * y[2]);
++                    po[3] = f32_to_f16_bits(g_f16_to_f32[pa[3]] * y[3]);
++                    po[4] = f32_to_f16_bits(g_f16_to_f32[pa[4]] * y[4]);
++                    po[5] = f32_to_f16_bits(g_f16_to_f32[pa[5]] * y[5]);
++                    po[6] = f32_to_f16_bits(g_f16_to_f32[pa[6]] * y[6]);
++                    po[7] = f32_to_f16_bits(g_f16_to_f32[pa[7]] * y[7]);
++                }
++            } else {
++                for (uint64_t hw = 0; hw < hw_n; hw++, pa += 8, po += 8) {
++                    for (uint32_t l = 0; l < 8; l++)
++                        po[l] = f32_to_f16_bits(apply_bin(kind, g_f16_to_f32[pa[l]], y[l]));
++                }
++            }
++            if (lanes < 8) {
++                uint16_t *pz = o16 + ((uint64_t)(nn * c1 + g) * hw_n) * 8;
++                for (uint64_t hw = 0; hw < hw_n; hw++, pz += 8)
++                    for (uint32_t l = lanes; l < 8; l++) pz[l] = 0;
++            }
++        }
++    }
++    free(bv);
++    return 1;
++}
++
++/* Broadcast binary op over [N, C, H, W]: out = in0 <op> in1. */
++static int run_binary(struct orknn_context *ctx, uint32_t op, int kind)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const uint32_t *d0 = m->tensor_dims + oi->input_tensors[0] * 4;
++    const uint32_t *d1 = m->tensor_dims + oi->input_tensors[1] * 4;
++    const uint32_t *do_ = m->tensor_dims + oi->output_tensors[0] * 4;
++    uint32_t db[4];
++    for (int k = 0; k < 4; k++) {
++        db[k] = d0[k] > d1[k] ? d0[k] : d1[k];
++        if ((d0[k] != 1 && d0[k] != db[k]) || (d1[k] != 1 && d1[k] != db[k])) {
++            orknn_log(0, "cpu: op %u binary dims %u%u%u%u vs %u%u%u%u", op,
++                      d0[0], d0[1], d0[2], d0[3], d1[0], d1[1], d1[2], d1[3]);
++            return -1;
++        }
++    }
++    int fast = run_binary_nc1hwc2_fast(ctx, oi->input_tensors[0], d0,
++                                       oi->input_tensors[1], d1,
++                                       oi->output_tensors[0], do_, kind);
++    if (fast != 0)
++        return fast > 0 ? 0 : -1;
++    if (kind == 1 || kind == 2 || kind == 4 || kind == 5) {
++        /* commutative: try swapped operands when input 1 is the full tensor */
++        fast = run_binary_nc1hwc2_fast(ctx, oi->input_tensors[1], d1,
++                                       oi->input_tensors[0], d0,
++                                       oi->output_tensors[0], do_, kind);
++        if (fast != 0)
++            return fast > 0 ? 0 : -1;
++    }
++    char *err = NULL;
++    float *a = tensor_load(ctx, oi->input_tensors[0], d0, &err);
++    if (!a) {
++        orknn_log(0, "cpu: op %u load input 0 failed: %s", op, err);
++        return -1;
++    }
++    float *b = tensor_load(ctx, oi->input_tensors[1], d1, &err);
++    if (!b) {
++        orknn_log(0, "cpu: op %u load input 1 failed: %s", op, err);
++        free(a);
++        return -1;
++    }
++    uint64_t n = tensor_elems(db);
++    float *out = malloc((n ? n : 1) * sizeof(float));
++    if (!out) {
++        free(a);
++        free(b);
++        return -1;
++    }
++    /* Broadcast strides: real element strides of each source's [N,C,H,W]
++     * layout, with 0 for a broadcast dim (source dim 1, output > 1).
++     * The odometer below walks the output flat index (w fastest); using
++     * 0/1 flags here instead of element strides would read a[c + w] —
++     * correct only for single-channel vectors, garbage for C > 1 (the
++     * YOLO decode's per-channel Sub/Add/Mul read channel 1 from the
++     * channel-0 row). */
++    uint64_t sa[4] = {0, 0, 0, 0}, sb[4] = {0, 0, 0, 0};
++    {
++        uint64_t pa = 1, pb = 1;
++        for (int k = 3; k >= 0; k--) {
++            sa[k] = (d0[k] == 1 && db[k] > 1) ? 0 : pa;
++            sb[k] = (d1[k] == 1 && db[k] > 1) ? 0 : pb;
++            pa *= d0[k];
++            pb *= d1[k];
++        }
++    }
++    uint64_t off_a = 0, off_b = 0;
++    uint32_t idx[4] = {0, 0, 0, 0};
++    for (uint64_t i = 0; i < n; i++) {
++        float x = a[off_a], y = b[off_b], r;
++        switch (kind) {
++        case 0: r = x - y; break;
++        case 1: r = x + y; break;
++        case 2: r = x * y; break;
++        case 3: r = y != 0.0f ? x / y : 0.0f; break;
++        case 4: r = x > y ? x : y; break;
++        default: r = x < y ? x : y; break;
++        }
++        out[i] = r;
++        for (int k = 3; k >= 0; k--) {
++            off_a += sa[k];
++            off_b += sb[k];
++            if (++idx[k] < db[k]) break;
++            idx[k] = 0;
++            off_a -= (uint64_t)db[k] * sa[k];
++            off_b -= (uint64_t)db[k] * sb[k];
++        }
++    }
++    int ret = tensor_store(ctx, oi->output_tensors[0], out, do_, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u binary store failed: %s", op, err);
++    free(a);
++    free(b);
++    free(out);
++    return ret;
++}
++
++static int run_unary(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const uint32_t *di = m->tensor_dims + oi->input_tensors[0] * 4;
++    const char *t = oi->type;
++    char *err = NULL;
++    float *buf = tensor_load(ctx, oi->input_tensors[0], di, &err);
++    if (!buf) {
++        orknn_log(0, "cpu: op %u %s load failed: %s", op, t, err);
++        return -1;
++    }
++    uint64_t n = tensor_elems(di);
++    for (uint64_t i = 0; i < n; i++) {
++        float x = buf[i];
++        if (t[0] == 'S')
++            buf[i] = 1.f / (1.f + expf(-x));
++        else if (t[0] == 'E')
++            buf[i] = expf(x);
++        else if (t[0] == 'N')
++            buf[i] = -x;
++        else
++            buf[i] = x > 0.f ? x : 0.f;
++    }
++    int ret = tensor_store(ctx, oi->output_tensors[0], buf, di, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u %s store failed: %s", op, t, err);
++    free(buf);
++    return ret;
++}
++
++/* Concatenate the op's data inputs. Inputs after the ones that make up the
++ * output are compiler scratch tensors (`_exSecondary`) and the identity
++ * kernel of the FC-style lowering (`_conv_weight`); both are skipped. */
++static int run_concat(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const uint32_t *do_ = m->tensor_dims + oi->output_tensors[0] * 4;
++    int attr_axis = m->op_attr8 ? (int)m->op_attr8[op] : 0;
++    uint32_t used[ORKNN_MAX_OP_INPUTS];
++    uint32_t n_used = 0;
++    int axis = -1;
++    for (int tr = 0; tr < 5 && axis < 0; tr++) {
++        int ax = tr == 0 ? attr_axis : tr - 1;
++        if (tr > 0 && ax == attr_axis) continue;
++        if (ax < 0 || ax > 3) continue;
++        uint32_t sum = 0, nu = 0, ok = 1;
++        for (uint32_t k = 0; k < oi->input_count && ok; k++) {
++            uint32_t ti = oi->input_tensors[k];
++            if (tensor_is_weight(m, ti)) continue;
++            const uint32_t *di = m->tensor_dims + ti * 4;
++            if (sum >= do_[ax]) break;          /* scratch beyond the data */
++            for (int a = 0; a < 4; a++)
++                if (a != ax && di[a] != do_[a]) ok = 0;
++            if (!ok) break;
++            sum += di[ax];
++            used[nu++] = ti;
++        }
++        if (ok && nu > 0 && sum == do_[ax]) {
++            axis = ax;
++            n_used = nu;
++        }
++    }
++    if (axis < 0) {
++        orknn_log(0, "cpu: op %u Concat: no axis matches the output dims %u%u%u%u",
++                  op, do_[0], do_[1], do_[2], do_[3]);
++        return -1;
++    }
++    uint32_t inner = 1, outer = 1;
++    for (int k = axis + 1; k < 4; k++) inner *= do_[k];
++    for (int k = 0; k < axis; k++) outer *= do_[k];
++    uint64_t n = tensor_elems(do_);
++    int all_u16 = 1;
++    for (uint32_t k = 0; k < n_used; k++)
++        if (tensor_format(ctx, used[k]) == TF_FP32) all_u16 = 0;
++    if (all_u16) {
++        uint16_t *out = malloc((n ? n : 1) * sizeof(uint16_t));
++        if (!out) return -1;
++        char *err = NULL;
++        int ret = 0;
++        uint32_t at = 0;
++        for (uint32_t k = 0; k < n_used && !ret; k++) {
++            const uint32_t *di = m->tensor_dims + used[k] * 4;
++            uint32_t len = di[axis];
++            uint16_t *in = tensor_load_u16(ctx, used[k], di, &err);
++            if (!in) {
++                orknn_log(0, "cpu: op %u Concat load input %u failed: %s", op, k, err);
++                ret = -1;
++                break;
++            }
++            for (uint32_t o = 0; o < outer; o++)
++                memcpy(out + ((uint64_t)o * do_[axis] + at) * inner,
++                       in + (uint64_t)o * len * inner,
++                       (uint64_t)len * inner * sizeof(uint16_t));
++            free(in);
++            at += len;
++        }
++        if (!ret) {
++            ret = tensor_store_u16(ctx, oi->output_tensors[0], out, do_, &err);
++            if (ret)
++                orknn_log(0, "cpu: op %u Concat store failed: %s", op, err);
++        }
++        free(out);
++        return ret;
++    }
++    float *out = malloc((n ? n : 1) * sizeof(float));
++    if (!out) return -1;
++    char *err = NULL;
++    int ret = 0;
++    uint32_t at = 0;
++    for (uint32_t k = 0; k < n_used && !ret; k++) {
++        const uint32_t *di = m->tensor_dims + used[k] * 4;
++        uint32_t len = di[axis];
++        float *in = tensor_load(ctx, used[k], di, &err);
++        if (!in) {
++            orknn_log(0, "cpu: op %u Concat load input %u failed: %s", op, k, err);
++            ret = -1;
++            break;
++        }
++        for (uint32_t o = 0; o < outer; o++)
++            for (uint32_t c = 0; c < len; c++)
++                memcpy(out + ((uint64_t)o * do_[axis] + at + c) * inner,
++                       in + ((uint64_t)o * len + c) * inner,
++                       inner * sizeof(float));
++        free(in);
++        at += len;
++    }
++    if (!ret) {
++        ret = tensor_store(ctx, oi->output_tensors[0], out, do_, &err);
++        if (ret)
++            orknn_log(0, "cpu: op %u Concat store failed: %s", op, err);
++    }
++    free(out);
++    return ret;
++}
++
++/* 1x1 convolution / FC-style op: out[co] = sum_ci w[co][ci] * in[ci] (+ bias).
++ * Weights are the CNA atoms [kernel block of 16][input block of 32]
++ * [kernel][channel]: kernel k, channel c sits at
++ *   sum of the earlier kernel blocks + sum of the earlier channel blocks of
++ *   its own + (k % 16) * block + (c % 32).
++ * icp is the stored size of a full input-channel block: 32, the padded
++ * tail (17..31 leftover channels), or the compact tail / the 8 or 16 lanes
++ * of a narrow input. */
++static float conv_weight(const uint8_t *wt, uint32_t k, uint32_t c, uint32_t K,
++                         uint32_t C, uint32_t icp)
++{
++    uint32_t nb = (C + 31) / 32;
++    uint32_t kb = k / 16, cb = c / 32;
++    uint64_t off = 0;
++    for (uint32_t b = 0; b < kb; b++)
++        for (uint32_t bb = 0; bb < nb; bb++)
++            off += (uint64_t)ORKNN_MIN2(16, K - 16 * b) *
++                   (bb + 1 < nb ? 32 : icp - 32 * bb);
++    for (uint32_t bb = 0; bb < cb; bb++)
++        off += (uint64_t)ORKNN_MIN2(16, K - 16 * kb) * (bb + 1 < nb ? 32 : icp - 32 * bb);
++    off += (uint64_t)(k % 16) * (cb + 1 < nb ? 32 : icp - 32 * cb) + (c % 32);
++    uint16_t bits;
++    __fp16 hp;
++    memcpy(&bits, wt + off * 2, 2);
++    memcpy(&hp, &bits, 2);
++    return (float)hp;
++}
++
++/* Stored size of a full input-channel block of a weight tensor, as the CNA
++ * packs it: the native dims' last entry when they describe this kernel set,
++ * else a 32-padded block when the leftover exceeds 16 channels, else the
++ * compact layout (and 16 lanes for narrow inputs without native dims). */
++static uint32_t weight_block_size(struct orknn_model *m, uint32_t ti_w,
++                                  uint32_t K, uint32_t C)
++{
++    uint32_t nb = (C + 31) / 32;
++    if (m->tensor_native_n && m->tensor_native_n[ti_w] >= 6 &&
++        m->tensor_native[ti_w * 6 + 4] == K) {
++        uint32_t icp = m->tensor_native[ti_w * 6 + 5];
++        if (icp >= C && icp <= (nb ? nb : 1) * 32) return icp;
++    }
++    if (C <= 16) return 16;
++    return (C % 32 > 16) ? nb * 32 : C;
++}
++
++static int run_conv1x1(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const char *t = oi->type;
++    if (oi->input_count < 2 || oi->output_count < 1) {
++        orknn_log(0, "cpu: op %u %s needs a feature and a weight input", op, t);
++        return -1;
++    }
++    uint32_t ti_in = oi->input_tensors[0], ti_w = oi->input_tensors[1];
++    if (!tensor_is_weight(m, ti_w)) {
++        orknn_log(0, "cpu: op %u %s: input 1 is not a weight blob", op, t);
++        return -1;
++    }
++    const uint32_t *di = m->tensor_dims + ti_in * 4;
++    const uint32_t *dw = m->tensor_dims + ti_w * 4;
++    const uint32_t *do_ = m->tensor_dims + oi->output_tensors[0] * 4;
++    uint32_t N = di[0], C = di[1], H = di[2], W = di[3], K = dw[0];
++    if (K != do_[1] || H != do_[2] || W != do_[3] || dw[1] > C ||
++        (dw[2] != 1 && dw[2] != 0) || (dw[3] != 1 && dw[3] != 0)) {
++        orknn_log(0, "cpu: op %u %s: not a 1x1 mapping in %u%u%u%u w %u%u%u%u "
++                     "out %u%u%u%u", op, t, di[0], di[1], di[2], di[3],
++                  dw[0], dw[1], dw[2], dw[3], do_[0], do_[1], do_[2], do_[3]);
++        return -1;
++    }
++    uint32_t ic_pad = weight_block_size(m, ti_w, K, C);
++    if (!ic_pad || ic_pad < C) ic_pad = (C + 15) / 16 * 16;
++    uint32_t wavail = 0;
++    const uint8_t *wt = tensor_base(ctx, ti_w, &wavail);
++    if (!wt) {
++        orknn_log(0, "cpu: op %u %s: weights unavailable", op, t);
++        return -1;
++    }
++    /* Bias: float32 per kernel when the op has a third, constant, input. */
++    float *bias = calloc(K ? K : 1, sizeof(float));
++    if (!bias) return -1;
++    if (oi->input_count >= 3 && tensor_is_weight(m, oi->input_tensors[2]) &&
++        m->tensor_dims[oi->input_tensors[2] * 4] == K) {
++        uint32_t bavail = 0;
++        const uint8_t *b = tensor_base(ctx, oi->input_tensors[2], &bavail);
++        if (b && bavail >= K * 4)
++            for (uint32_t k = 0; k < K; k++) {
++                float f;
++                memcpy(&f, b + k * 4, 4);
++                bias[k] = f;
++            }
++    }
++    char *err = NULL;
++    float *in = tensor_load(ctx, ti_in, di, &err);
++    if (!in) {
++        orknn_log(0, "cpu: op %u %s load failed: %s", op, t, err);
++        free(bias);
++        return -1;
++    }
++    uint64_t spatial = (uint64_t)H * W;
++    uint64_t n = tensor_elems(do_);
++    float *out = malloc((n ? n : 1) * sizeof(float));
++    if (!out) {
++        free(in);
++        free(bias);
++        return -1;
++    }
++    for (uint32_t nn = 0; nn < N; nn++)
++        for (uint64_t p = 0; p < spatial; p++)
++            for (uint32_t k = 0; k < K; k++) {
++                float acc = bias[k];
++                const float *ip = in + ((uint64_t)nn * C) * spatial + p;
++                for (uint32_t c = 0; c < C; c++)
++                    acc += conv_weight(wt, k, c, K, C, ic_pad) * ip[(uint64_t)c * spatial];
++                if (strstr(t, "Swish") || strstr(t, "Silu"))
++                    acc = acc / (1.f + expf(-acc));
++                else if (strstr(t, "Sigmoid"))
++                    acc = 1.f / (1.f + expf(-acc));
++                else if (strstr(t, "Relu") || strstr(t, "ReLU"))
++                    acc = acc > 0.f ? acc : 0.f;
++                out[((uint64_t)(nn * K + k)) * spatial + p] = acc;
++            }
++    int ret = tensor_store(ctx, oi->output_tensors[0], out, do_, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u %s store failed: %s", op, t, err);
++    free(in);
++    free(out);
++    free(bias);
++    return ret;
++}
++
++/* exMatMul with a constant vector: out[c] = sum_k b[k] * a[k, c], the ONNX
++ * ReduceMean over the position axis of a [K, C] tensor (the dual-input
++ * SplitNet's image pooling: [1, K, 1, C] x [1, K, 1, 1] -> [1, C, 1, 1]). */
++static int run_matmul(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    if (oi->input_count < 2 || oi->output_count < 1) {
++        orknn_log(0, "cpu: op %u exMatMul needs two inputs", op);
++        return -1;
++    }
++    uint32_t ti_a = oi->input_tensors[0], ti_b = oi->input_tensors[1];
++    const uint32_t *da = m->tensor_dims + ti_a * 4;
++    const uint32_t *db = m->tensor_dims + ti_b * 4;
++    const uint32_t *do_ = m->tensor_dims + oi->output_tensors[0] * 4;
++    uint32_t K = da[1], C = da[3], N = da[0];
++    if (!tensor_is_weight(m, ti_b) || da[2] != 1 || db[0] != 1 || db[1] != K ||
++        db[2] != 1 || db[3] != 1 || do_[0] != N || do_[1] != C ||
++        do_[2] != 1 || do_[3] != 1) {
++        orknn_log(0, "cpu: op %u exMatMul: unsupported form in %u%u%u%u x %u%u%u%u "
++                     "-> %u%u%u%u", op, da[0], da[1], da[2], da[3], db[0], db[1],
++                  db[2], db[3], do_[0], do_[1], do_[2], do_[3]);
++        return -1;
++    }
++    uint32_t bavail = 0;
++    const uint8_t *wb = tensor_base(ctx, ti_b, &bavail);
++    uint8_t bdt = m->tensor_dtype ? m->tensor_dtype[ti_b] : 10;
++    if (!wb || bavail < K * (bdt == 1 ? 4 : 2)) {
++        orknn_log(0, "cpu: op %u exMatMul: weights unavailable", op);
++        return -1;
++    }
++    float *b = malloc(K * sizeof(float));
++    char *err = NULL;
++    float *a = tensor_load(ctx, ti_a, da, &err);
++    uint64_t n = tensor_elems(do_);
++    float *out = calloc(n ? n : 1, sizeof(float));
++    if (!b || !a || !out) {
++        orknn_log(0, "cpu: op %u exMatMul %s", op, a ? "out of memory" : err);
++        free(b);
++        free(a);
++        free(out);
++        return -1;
++    }
++    for (uint32_t k = 0; k < K; k++) {
++        if (bdt == 1) {
++            memcpy(&b[k], wb + k * 4, 4);
++        } else {
++            uint16_t bits;
++            __fp16 hp;
++            memcpy(&bits, wb + k * 2, 2);
++            memcpy(&hp, &bits, 2);
++            b[k] = (float)hp;
++        }
++    }
++    for (uint32_t nn = 0; nn < N; nn++)
++        for (uint32_t c = 0; c < C; c++) {
++            float acc = 0.f;
++            for (uint32_t k = 0; k < K; k++)
++                acc += b[k] * a[((uint64_t)nn * K + k) * C + c];
++            out[(uint64_t)nn * C + c] = acc;
++        }
++    int ret = tensor_store(ctx, oi->output_tensors[0], out, do_, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u exMatMul store failed: %s", op, err);
++    free(b);
++    free(a);
++    free(out);
++    return ret;
++}
++
++static int type_in_list(const char *t, const char *list)
++{
++    size_t tl = strlen(t);
++    const char *p = list;
++    while (*p) {
++        const char *comma = strchr(p, ',');
++        size_t n = comma ? (size_t)(comma - p) : strlen(p);
++        if (n == tl && memcmp(p, t, n) == 0) return 1;
++        if (!comma) break;
++        p = comma + 1;
++    }
++    return 0;
++}
++
++/* One pass over all tasks: per-op task count, whether the op owns INT16
++ * "reformat" tasks (RDMA PROC_PRECISION == INT16) and whether any of them
++ * carries a line/surface notch. Tasks omit registers that keep their
++ * value, so the walk tracks the persistent register file. */
++static void collect_task_stats(struct orknn_context *ctx, uint32_t *ntask,
++                               uint8_t *i16, uint8_t *strided)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct task_entry *tasks = (const struct task_entry *)m->task_data;
++    if (!tasks || !ctx->weight_bo.map) return;
++    uint32_t *rf = calloc(0x8000, sizeof(uint32_t));
++    if (!rf) return;
++    for (uint32_t t = 0; t < m->task_count; t++) {
++        uint64_t off = tasks[t].regcmd_addr;
++        /* The PC reads (amt + 1) * 2 entries; the terminator ends it. */
++        uint64_t n = (uint64_t)(tasks[t].f[6] + 1) * 2 * 8;
++        if (off + n > ctx->weight_bo.size) continue;
++        const uint64_t *entries = (const uint64_t *)
++            ((const uint8_t *)ctx->weight_bo.map + off);
++        for (uint64_t e = 0; e < n / 8; e++) {
++            uint64_t x = entries[e];
++            uint16_t reg = (uint16_t)(x & 0xffff);
++            uint32_t val = (uint32_t)(x >> 16);
++            if ((x >> 48) == 0x0081)
++                break;
++            if (reg < 0x8000)
++                rf[reg] = val;
++        }
++        uint32_t op_idx = tasks[t].f[1];
++        if (op_idx >= m->op_count) continue;
++        ntask[op_idx]++;
++        if (tasks[t].f[2] == 0x18 && ((rf[0x5044] >> 5) & 7) == 1) {
++            i16[op_idx] = 1;
++            if ((rf[0x5048] & 0xfff80000u) || (rf[0x504c] & 0xfffffff0u))
++                strided[op_idx] = 1;
++        }
++    }
++    free(rf);
++}
++
++/* Types the fallback implements when asked to (ORKNN_CPU_OPS). */
++static int type_supported(const char *t)
++{
++    return strcmp(t, "Transpose") == 0 || type_is_softmax(t) ||
++           type_is_reshape(t) || strcmp(t, "Split") == 0 ||
++           strcmp(t, "Concat") == 0 || type_is_binary(t) || type_is_unary(t) ||
++           strcmp(t, "exSDPAttention") == 0 || type_is_pointwise_conv(t) ||
++           strncmp(t, "exMatMul", 8) == 0;
++}
++
++#define ORKNN_VECTOR_ELEMS 4096
++
++/* Ops of the vector tail (see orknn_cpu_detect): an elementwise op on at
++ * most two non-unit dims, a 1x1 kernel set with a single kernel over a
++ * vector (a dot product or a broadcast -- a feature map such as the
++ * [24, 24, 104] row-reducing conv stays on the NPU), or the weighted
++ * matmul. */
++static int vector_tail_op(struct orknn_model *m, uint32_t i)
++{
++    const struct orknn_op_info *oi = &m->ops[i];
++    const char *t = oi->type;
++    if (!m->tensor_dims || oi->output_count == 0) return 0;
++    const uint32_t *d = m->tensor_dims + oi->output_tensors[0] * 4;
++    uint64_t n = tensor_elems(d);
++    if (strncmp(t, "exMatMul", 8) == 0)
++        return n > 0 && n <= ORKNN_VECTOR_ELEMS;
++    if (n == 0 || n > ORKNN_VECTOR_ELEMS) return 0;
++    if (type_is_pointwise_conv(t)) {
++        if (oi->input_count < 2) return 0;
++        const uint32_t *dw = m->tensor_dims + oi->input_tensors[1] * 4;
++        const uint32_t *dn = m->tensor_dims + oi->input_tensors[0] * 4;
++        int nd_in = 0;
++        for (int k = 0; k < 4; k++)
++            nd_in += (dn[k] != 1);
++        return dw[0] == 1 && nd_in <= 2 &&
++               (dw[2] == 1 || dw[2] == 0) && (dw[3] == 1 || dw[3] == 0);
++    }
++    if (!type_is_binary(t)) return 0;
++    int nd = 0;
++    for (int k = 0; k < 4; k++)
++        nd += (d[k] != 1);
++    return nd <= 2;
++}
++
++/* A Reshape without any task is metadata only while the plan aliases its
++ * output to the input's storage.  A storage slot of its own means the vendor
++ * runtime re-tiles the tensor: the production SplitNet feeds its channel
++ * average pool from a [128, 156, 1, 1] FC cube ([128, 20, 1, 1, 8] native)
++ * that its Reshape builds from the [1, 128, 6, 26] backbone output. */
++static int reshape_retiles(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++
++    if (!m->tensor_offsets || !m->tensor_dims || ctx->unified_act ||
++        oi->input_count == 0 || oi->output_count == 0)
++        return 0;
++    uint32_t ti = oi->input_tensors[0], to = oi->output_tensors[0];
++    if (ti >= m->tensor_count || to >= m->tensor_count) return 0;
++    if (tensor_is_weight(m, ti) || tensor_is_weight(m, to)) return 0;
++    if (m->tensor_is_sg_output && m->tensor_is_sg_output[ti])
++        return 0;
++    /* A Reshape that targets the model output is left to the output
++     * discovery while the input already is planar (the INT16-reformat
++     * results of the detect heads).  An atom input does need the copy:
++     * REC's final Reshape turns the Transpose's [40, 6625, 1, 1] atom tensor
++     * into the planar [1, 40, 1, 6625] fetch tensor. */
++    if (m->tensor_is_sg_output && m->tensor_is_sg_output[to]) {
++        if (!m->tensor_native_n)
++            return 0;
++        if (m->tensor_native_n[ti] == 3 || m->tensor_native_n[to] != 3)
++            return 0;
++    }
++    if (m->tensor_offsets[ti] == m->tensor_offsets[to]) return 0;
++    return tensor_elems(m->tensor_dims + ti * 4) ==
++           tensor_elems(m->tensor_dims + to * 4);
++}
++
++int orknn_cpu_detect(struct orknn_context *ctx)
++{
++    struct orknn_model *m = &ctx->model;
++    if (!m->ops || m->op_count == 0 || m->op_cpu) return 0;
++    m->op_cpu = calloc(m->op_count, 1);
++    m->op_taskless = calloc(m->op_count, 1);
++    m->op_attrs = calloc((size_t)m->op_count * ORKNN_ATTRS_PER_OP,
++                         sizeof(struct orknn_op_attr));
++    m->op_attr_count = calloc(m->op_count, sizeof(uint32_t));
++    if (!m->op_cpu) return -1;
++    if (m->op_attrs && m->op_attr_count)
++        for (uint32_t i = 0; i < m->op_count; i++)
++            decode_attrs(m, i);
++    if (getenv("ORKNN_NO_CPU")) {
++        orknn_log(1, "cpu: fallback disabled by ORKNN_NO_CPU");
++        return 0;
++    }
++    uint32_t *ntask = calloc(m->op_count, sizeof(uint32_t));
++    uint8_t *i16 = calloc(m->op_count, 1);
++    uint8_t *strided = calloc(m->op_count, 1);
++    static const char *const reasons[] = {
++        "env", "transpose", "staged softmax", "int16 reformat", "const operand",
++        "re-tiled reshape", "attention", "vector tail"
++    };
++    uint8_t *why = calloc(m->op_count, 1);
++    if (ntask && i16 && strided)
++        collect_task_stats(ctx, ntask, i16, strided);
++    const char *extra = getenv("ORKNN_CPU_OPS");
++    uint32_t n = 0;
++    for (uint32_t i = 0; i < m->op_count; i++) {
++        const char *t = m->ops[i].type;
++        int cpu = 0;
++        if (extra && type_in_list(t, extra)) {
++            cpu = 1;
++            why[i] = 1;
++        } else if (strcmp(t, "Transpose") == 0) {
++            cpu = 1;
++            why[i] = 2;
++        } else if (strcmp(t, "exSDPAttention") == 0) {
++            /* K / V become run-time weights of FC tasks behind transpose
++             * reformats; the emulator does not model that stream. */
++            cpu = 1;
++            why[i] = 7;
++        } else if (type_is_softmax(t)) {
++            /* A per-position softmax staged through copy/FC tasks; the
++             * compact lowering (a dozen tasks) runs on the NPU.  The
++             * dual-input SplitNet's [24, 104] softmax stages through 24
++             * INT16-reformat / FC tasks. */
++            if ((ntask && ntask[i] >= ORKNN_SOFTMAX_CPU_TASKS) || (strided && strided[i])) {
++                cpu = 1;
++                why[i] = 3;
++            }
++        } else if (type_is_reshape(t)) {
++            /* INT16 reformat chains transpose through a scratch tensor. */
++            if (i16 && i16[i]) {
++                cpu = 1;
++                why[i] = 4;
++            } else if (ntask && ntask[i] == 0 && reshape_retiles(ctx, i)) {
++                cpu = 1;
++                why[i] = 6;
++            }
++        } else if (type_is_binary(t) || strcmp(t, "Split") == 0 ||
++                   strcmp(t, "Concat") == 0) {
++            /* Const-operand lowering (YOLO decode): Sub/Add/Mul read their
++             * anchors / strides / 0.5 scale from weight-BO blobs and the
++             * head Concat carries its identity weight as an extra input;
++             * the runtime reads those directly, so the op runs on the CPU.
++             * Split only when the input's last dim is the flattened anchor
++             * axis (W >= 4096): the em=0x18 main/tail lowering of those
++             * splits does not survive the NPU emulation (denormal weights,
++             * v13/v21). Backbone chunk splits (small W) run on the NPU —
++             * their reformat tasks place the halves per the task stream,
++             * while the CPU fallback would place them by FB f13, which not
++             * every conversion keeps consistent with the stream (cls_real
++             * has the halves swapped). */
++            if (m->tensor_weight_blob) {
++                for (uint32_t j = 0; j < m->ops[i].input_count && j < 8; j++) {
++                    uint32_t ti = m->ops[i].input_tensors[j];
++                    if (ti < m->tensor_count && tensor_is_weight(m, ti)) {
++                        if (strcmp(t, "Split") == 0) {
++                            const uint32_t *di =
++                                m->tensor_dims + m->ops[i].input_tensors[0] * 4;
++                            if (di[3] < 4096)
++                                continue;
++                        }
++                        cpu = 1;
++                        why[i] = 5;
++                        break;
++                    }
++                }
++            }
++        }
++        /* Vector tail of the dual-input SplitNet (line fit inside the
++         * graph): elementwise ops, dot-product kernels and the weighted
++         * matmul on vectors and scalars, at most 4096 output elements.
++         * Their NPU lowering -- INT16 reformat / EW stages with broadcast,
++         * FC reduce-sums -- is not modelled; on the CPU they cost nothing.
++         * Kernels with a real kernel count keep their NPU path (the CLS
++         * classifier). */
++        if (!cpu && vector_tail_op(m, i)) {
++            cpu = 1;
++            why[i] = 8;
++        }
++        if (cpu && !type_supported(t)) {
++            orknn_log(0, "cpu: op %u %s has no CPU implementation, stays on NPU",
++                      i, t);
++            cpu = 0;
++        }
++        if (cpu && m->ops[i].input_count > 0 && m->ops[i].output_count > 0) {
++            m->op_cpu[i] = 1;
++            if (m->op_taskless && ntask && ntask[i] == 0)
++                m->op_taskless[i] = 1;
++            n++;
++        } else if (cpu) {
++            orknn_log(0, "cpu: op %u %s marked CPU but has %u in / %u out",
++                      i, t, m->ops[i].input_count, m->ops[i].output_count);
++        }
++    }
++    free(ntask);
++    free(i16);
++    free(strided);
++    m->n_cpu_ops = n;
++    orknn_log(1, "cpu: %u op(s) executed by the runtime:", n);
++    for (uint32_t i = 0; i < m->op_count; i++) {
++        if (!m->op_cpu[i]) continue;
++        const struct orknn_op_info *oi = &m->ops[i];
++        const uint32_t *di = m->tensor_dims ? m->tensor_dims + oi->input_tensors[0] * 4 : NULL;
++        const uint32_t *do_ = m->tensor_dims ? m->tensor_dims + oi->output_tensors[0] * 4 : NULL;
++        orknn_log(1, "cpu:   op %u %s (%s) in=%u [%u,%u,%u,%u] out=%u [%u,%u,%u,%u]",
++                  i, oi->type,
++                  (why[i] >= 1 && why[i] < 8) ? reasons[why[i] - 1] : "?",
++                  oi->input_tensors[0],
++                  di ? di[0] : 0, di ? di[1] : 0, di ? di[2] : 0, di ? di[3] : 0,
++                  oi->output_tensors[0],
++                  do_ ? do_[0] : 0, do_ ? do_[1] : 0, do_ ? do_[2] : 0, do_ ? do_[3] : 0);
++    }
++    free(why);
++
++    return 0;
++}
++
++/* exSDPAttention (scaled dot-product attention): inputs Q, K, V as
++ * [heads, dim, 1, steps], output [heads, dim, 1, q_steps].  Its NPU
++ * lowering stages K and V through transpose reformats and runs the two
++ * matrix products as FC tasks that take those tiles as run-time weights;
++ * the emulator does not model that task stream, so the runtime computes
++ * the op: softmax(Q K^T / sqrt(dim)) V, without a mask. */
++static int run_attention(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const char *t = oi->type;
++    if (oi->input_count < 3 || oi->output_count < 1) {
++        orknn_log(0, "cpu: op %u %s needs Q, K and V inputs", op, t);
++        return -1;
++    }
++    uint32_t tq = oi->input_tensors[0], tk = oi->input_tensors[1];
++    uint32_t tv = oi->input_tensors[2], to = oi->output_tensors[0];
++    const uint32_t *dq = m->tensor_dims + tq * 4;
++    const uint32_t *dk = m->tensor_dims + tk * 4;
++    const uint32_t *dv = m->tensor_dims + tv * 4;
++    const uint32_t *do_ = m->tensor_dims + to * 4;
++    uint32_t heads = dq[0], dim = dq[1];
++    uint64_t qs = (uint64_t)dq[2] * dq[3], ks = (uint64_t)dk[2] * dk[3];
++    if (dq[2] != 1 || dk[0] != heads || dk[1] != dim ||
++        dv[0] != heads || dv[1] != dim ||
++        (uint64_t)dv[2] * dv[3] != ks || do_[0] != heads || do_[1] != dim ||
++        (uint64_t)do_[2] * do_[3] != qs || qs == 0 || ks == 0) {
++        orknn_log(0, "cpu: op %u %s: unsupported shapes q %u%u%u%u k %u%u%u%u "
++                     "v %u%u%u%u out %u%u%u%u", op, t,
++                  dq[0], dq[1], dq[2], dq[3], dk[0], dk[1], dk[2], dk[3],
++                  dv[0], dv[1], dv[2], dv[3],
++                  do_[0], do_[1], do_[2], do_[3]);
++        return -1;
++    }
++    char *err = NULL;
++    float *q = tensor_load(ctx, tq, dq, &err);
++    float *k = q ? tensor_load(ctx, tk, dk, &err) : NULL;
++    float *v = k ? tensor_load(ctx, tv, dv, &err) : NULL;
++    if (!v) {
++        orknn_log(0, "cpu: op %u %s load failed: %s", op, t, err);
++        free(q);
++        free(k);
++        return -1;
++    }
++    float *scores = malloc(ks * sizeof(float));
++    float *out = malloc((size_t)heads * dim * qs * sizeof(float));
++    float *qh = malloc((size_t)qs * dim * sizeof(float));
++    float *kh = malloc((size_t)ks * dim * sizeof(float));
++    if (!scores || !out || !qh || !kh) {
++        free(q);
++        free(k);
++        free(v);
++        free(scores);
++        free(out);
++        free(qh);
++        free(kh);
++        return -1;
++    }
++    float scale = 1.f / sqrtf((float)dim);
++    for (uint32_t h = 0; h < heads; h++) {
++        const float *qbase = q + (uint64_t)h * dim * qs;
++        const float *kbase = k + (uint64_t)h * dim * ks;
++        const float *vbase = v + (uint64_t)h * dim * ks;
++        float *obase = out + (uint64_t)h * dim * qs;
++        for (uint64_t i = 0; i < qs; i++)
++            for (uint32_t d = 0; d < dim; d++)
++                qh[i * dim + d] = qbase[(uint64_t)d * qs + i];
++        for (uint64_t j = 0; j < ks; j++)
++            for (uint32_t d = 0; d < dim; d++)
++                kh[j * dim + d] = kbase[(uint64_t)d * ks + j];
++        for (uint64_t i = 0; i < qs; i++) {
++            const float *qi = qh + i * dim;
++            float mx = -INFINITY;
++            for (uint64_t j = 0; j < ks; j++) {
++                const float *kj = kh + j * dim;
++                float acc = 0.f;
++                for (uint32_t d = 0; d < dim; d++)
++                    acc += qi[d] * kj[d];
++                acc *= scale;
++                scores[j] = acc;
++                if (acc > mx) mx = acc;
++            }
++            float sum = 0.f;
++            for (uint64_t j = 0; j < ks; j++) {
++                float e = fast_expf(scores[j] - mx);
++                scores[j] = e;
++                sum += e;
++            }
++            float inv_sum = 1.f / sum;
++            for (uint64_t j = 0; j < ks; j++)
++                scores[j] *= inv_sum;
++            for (uint32_t d = 0; d < dim; d++) {
++                const float *vd = vbase + (uint64_t)d * ks;
++                float acc = 0.f;
++                for (uint64_t j = 0; j < ks; j++)
++                    acc += scores[j] * vd[j];
++                obase[(uint64_t)d * qs + i] = acc;
++            }
++        }
++    }
++    int ret = tensor_store(ctx, to, out, do_, &err);
++    if (ret)
++        orknn_log(0, "cpu: op %u %s store failed: %s", op, t, err);
++    free(q);
++    free(k);
++    free(v);
++    free(scores);
++    free(out);
++    free(qh);
++    free(kh);
++    return ret;
++}
++
++/* ======================================================================
++ * Tensor records for the emulator's stride cache
++ *
++ * One pseudo task per output tensor of a CPU op, submitted right after the
++ * runtime wrote the tensor:
++ *
++ *   PC_VERSION      = 'RKTM'        (marker)
++ *   DPU_DST_BASE    = tensor base
++ *   DPU_DST_SURF    = bytes per 8-channel group (W * H * 16)
++ *   DPU cube W/H/C  = tensor dims   (extent for the cache)
++ *   enable mask     = 0             (nothing executes)
++ *
++ * The register file is not touched: the emulator parses the task into a
++ * scratch copy. ORKNN_TMAP_RECORD=0 disables the records.
++ * ====================================================================== */
++
++#define RC_ENTRY(tgt, reg, val) \
++    (((uint64_t)(uint32_t)(tgt) << 48) | ((uint64_t)(uint32_t)(val) << 16) | \
++     (uint64_t)(uint16_t)(reg))
++
++static int tensor_needed_by_npu(struct orknn_model *m, uint32_t ti)
++{
++    if (!m->ops || !m->op_cpu) return 1;
++    for (uint32_t i = 0; i < m->op_count; i++) {
++        if (m->op_cpu[i]) continue;
++        const struct orknn_op_info *oi = &m->ops[i];
++        for (uint32_t k = 0; k < oi->input_count; k++) {
++            uint32_t inp = oi->input_tensors[k];
++            if (inp == ti || orknn_tensor_holder(m, inp) == ti)
++                return 1;
++        }
++    }
++    return 0;
++}
++
++int orknn_cpu_record_outputs(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    const char *sw = getenv("ORKNN_TMAP_RECORD");
++    if (sw && strcmp(sw, "0") == 0) return 0;
++    if (op >= m->op_count || !m->tensor_dims) return 0;
++    const struct orknn_op_info *oi = &m->ops[op];
++    int any_needed = 0;
++    for (uint32_t k = 0; k < oi->output_count; k++) {
++        uint32_t ti = oi->output_tensors[k];
++        if (!tensor_is_weight(m, ti) && ti < m->tensor_count &&
++            tensor_needed_by_npu(m, ti)) {
++            any_needed = 1;
++            break;
++        }
++    }
++    if (!any_needed) return 0;
++    if (!ctx->tmap_bo.map) {
++        if (orknn_bo_create_flags(ctx->npu_fd, 4096, 0x40b, &ctx->tmap_bo)) {
++            orknn_log(0, "cpu: tensor-record BO allocation failed");
++            return -1;
++        }
++        orknn_log(2, "cpu: tensor-record BO dma=0x%lx",
++                  (unsigned long)ctx->tmap_bo.dma_addr);
++    }
++    const struct task_entry *tasks = (const struct task_entry *)ctx->task_bo.map;
++    int ret = 0;
++    for (uint32_t k = 0; k < oi->output_count && !ret; k++) {
++        uint32_t ti = oi->output_tensors[k];
++        if (tensor_is_weight(m, ti) || ti >= m->tensor_count) continue;
++        uint32_t addr = 0;
++        if (tensor_dma_addr(ctx, ti, &addr)) continue;
++        const uint32_t *d = m->tensor_dims + ti * 4;
++        if (getenv("ORKNN_DEBUG_TENSOR")) {
++            /* Raw first atoms (NC1HWC2: [ch0_a0, ch1_a0, .., ch0_a1, ...]). */
++            uint32_t avail = 0;
++            const uint8_t *base = tensor_base(ctx, ti, &avail);
++            if (base && avail >= 32) {
++                char msg[256];
++                int p = snprintf(msg, sizeof(msg), "cpu: t%u [%u,%u,%u,%u] @0x%x:",
++                                 ti, d[0], d[1], d[2], d[3], addr);
++                for (int q = 0; q < 8 && p > 0 && p < (int)sizeof(msg) - 12; q++) {
++                    uint16_t bits;
++                    __fp16 hp;
++                    memcpy(&bits, base + q * 2, 2);
++                    memcpy(&hp, &bits, 2);
++                    p += snprintf(msg + p, sizeof(msg) - p, " %.4f", (float)hp);
++                }
++                orknn_log(0, "%s", msg);
++            }
++        }
++        uint32_t plane = d[2] * d[3] * 16;
++        /* Extent of the record: NC1HWC2 stacks the batch items behind each
++         * other ([N][C1][H][W][C2]), so the channel count carries the groups
++         * of every batch item -- REC's decoder Split reads head k of a
++         * [8, 15, 3, 40] tensor at base + k * C1 * plane, and a record of
++         * the first item alone left the other heads to whatever tensor
++         * record happened to cover their addresses. */
++        uint32_t ch = d[1] ? d[1] : 1;
++        if (m->tensor_native_n && ti < m->tensor_count &&
++            m->tensor_native_n[ti] == 5 && m->tensor_native[ti * 6] > 1)
++            ch = m->tensor_native[ti * 6] * ((ch + 7) / 8) * 8;
++        uint64_t *e = (uint64_t *)((uint8_t *)ctx->tmap_bo.map + ORKNN_TMAP_CMD_OFF);
++        uint32_t n = 0;
++        e[n++] = RC_ENTRY(0x1001, 0x0000, ORKNN_TMAP_MAGIC);
++        e[n++] = RC_ENTRY(0x1001, 0x4020, addr);
++        e[n++] = RC_ENTRY(0x1001, 0x4024, plane);
++        e[n++] = RC_ENTRY(0x1001, 0x4030, d[3] ? d[3] - 1 : 0);
++        e[n++] = RC_ENTRY(0x1001, 0x4034, d[2] ? d[2] - 1 : 0);
++        e[n++] = RC_ENTRY(0x1001, 0x403c, ((ch - 1) << 16) | (ch - 1));
++        e[n++] = RC_ENTRY(0x0041, 0x0000, 0);
++        e[n++] = RC_ENTRY(0x0081, 0x0008, 0);
++        /* Task header: a copy of the op's first task with the record's
++         * register stream, so the driver uses the same interrupt mask.  A
++         * task-less op borrows the first task behind it (or the last one). */
++        struct task_entry *pt = (struct task_entry *)ctx->tmap_bo.map;
++        memset(pt, 0, sizeof(*pt));
++        if (m->task_count) {
++            uint32_t src = m->task_count - 1;
++            for (uint32_t t = 0; t < m->task_count; t++) {
++                if (tasks[t].f[1] >= op) {
++                    src = t;
++                    break;
++                }
++            }
++            *pt = tasks[src];
++        }
++        pt->f[1] = op;
++        pt->f[2] = 0x18;
++        pt->f[6] = n - 2;
++        pt->pad = 0;
++        pt->regcmd_addr = ctx->tmap_bo.dma_addr + ORKNN_TMAP_CMD_OFF;
++        orknn_bo_sync_to_device(ctx->npu_fd, &ctx->tmap_bo);
++        /* Segment flags = RKNPU_JOB_PC (bit 0): the job programs the PC
++         * engine; block mode is 0 like orknn_npu_submit's segments. */
++        struct orknn_segment seg = {1, 0, 1, 1};
++        orknn_log(2, "cpu: record tensor %u at 0x%x surf 0x%x dims %u%u%u%u",
++                  ti, addr, plane, d[0], d[1], d[2], d[3]);
++        ret = orknn_npu_submit(ctx->npu_fd, &ctx->tmap_bo, &seg, ctx->core_mask);
++    }
++    return ret;
++}
++
++/* True when the op that produces tensor `ti` runs on the CPU: the tensor
++ * then holds plain FP16 NCHW data rather than NC1HWC2 atoms. */
++int orknn_tensor_from_cpu_op(struct orknn_context *ctx, uint32_t ti)
++{
++    struct orknn_model *m = &ctx->model;
++    int cpu = 0;
++    if (!m->ops || !m->op_cpu) return 0;
++    for (uint32_t i = 0; i < m->op_count; i++)
++        for (uint32_t k = 0; k < m->ops[i].output_count; k++)
++            if (m->ops[i].output_tensors[k] == ti)
++                cpu = m->op_cpu[i];
++    return cpu;
++}
++
++uint8_t *orknn_cpu_tensor_base(struct orknn_context *ctx, uint32_t ti,
++                               uint32_t *size)
++{
++    uint32_t avail = 0;
++    uint8_t *base = tensor_base(ctx, ti, &avail);
++    if (size)
++        *size = avail;
++    return base;
++}
++
++/* 1 when the CPU fallback stores tensor `ti` as contiguous FP16 NCHW (a
++ * 3-D native tensor); every other tensor gets NC1HWC2 atoms. */
++int orknn_cpu_tensor_is_planar(struct orknn_context *ctx, uint32_t ti)
++{
++    struct orknn_model *m = &ctx->model;
++
++    (void)ctx;
++    return ti < m->tensor_count && m->tensor_native_n && m->tensor_native_n[ti] == 3 &&
++           !tensor_is_weight(m, ti);
++}
++
++/* Return true when tensor `ti` has no consumer other than `allowed_op`. */
++static int tensor_only_consumed_by(struct orknn_model *m, uint32_t ti,
++                                   uint32_t allowed_op)
++{
++    for (uint32_t i = 0; i < m->op_count; i++) {
++        if (i == allowed_op) continue;
++        const struct orknn_op_info *oi = &m->ops[i];
++        for (uint32_t k = 0; k < oi->input_count; k++) {
++            uint32_t inp = oi->input_tensors[k];
++            if (inp == ti || orknn_tensor_holder(m, inp) == ti)
++                return 0;
++        }
++    }
++    return 1;
++}
++
++static float *load_broadcast_constant(struct orknn_context *ctx, uint32_t ti,
++                                      uint32_t channels, int *is_scalar)
++{
++    struct orknn_model *m = &ctx->model;
++    const uint32_t *d = m->tensor_dims + ti * 4;
++    uint64_t n = tensor_elems(d);
++
++    if (n != 1 && n != channels) return NULL;
++    for (int k = 0; k < 4; k++) {
++        uint32_t expected = (k == 1) ? channels : 1;
++        if (d[k] != 1 && d[k] != expected) return NULL;
++    }
++    char *err = NULL;
++    float *v = tensor_load(ctx, ti, d, &err);
++    if (v) *is_scalar = (n == 1);
++    return v;
++}
++
++/* Fuse Mul -> Add when the middle tensor has no other consumer.  A single
++ * final FP16 rounding avoids the intermediate conversion, store/load and
++ * sync ioctls; final-output and CTC regressions gate this fast path. */
++static int try_fuse_mul_add(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    if (op + 1 >= m->op_count || !m->op_cpu[op + 1]) return 0;
++    const struct orknn_op_info *mi = &m->ops[op];
++    const struct orknn_op_info *ai = &m->ops[op + 1];
++    if (strcmp(mi->type, "Mul") != 0 || strcmp(ai->type, "Add") != 0 ||
++        mi->input_count != 2 || mi->output_count != 1 ||
++        ai->input_count != 2 || ai->output_count != 1)
++        return 0;
++
++    uint32_t mid = mi->output_tensors[0];
++    int mid_pos = ai->input_tensors[0] == mid ? 0 :
++                  ai->input_tensors[1] == mid ? 1 : -1;
++    if (mid_pos < 0 || !tensor_only_consumed_by(m, mid, op + 1)) return 0;
++    int data_pos = tensor_is_weight(m, mi->input_tensors[0]) ? 1 : 0;
++    uint32_t data_ti = mi->input_tensors[data_pos];
++    uint32_t mul_ti = mi->input_tensors[1 - data_pos];
++    uint32_t add_ti = ai->input_tensors[1 - mid_pos];
++    uint32_t out_ti = ai->output_tensors[0];
++    if (tensor_is_weight(m, data_ti) || !tensor_is_weight(m, mul_ti) ||
++        !tensor_is_weight(m, add_ti))
++        return 0;
++    if (tensor_format(ctx, data_ti) != TF_NC1HWC2 ||
++        tensor_format(ctx, mid) != TF_NC1HWC2 ||
++        tensor_format(ctx, out_ti) != TF_NC1HWC2 ||
++        tensor_c2(m, data_ti) != 8 || tensor_c2(m, out_ti) != 8)
++        return 0;
++
++    const uint32_t *d = m->tensor_dims + data_ti * 4;
++    const uint32_t *dm = m->tensor_dims + mid * 4;
++    const uint32_t *do_ = m->tensor_dims + out_ti * 4;
++    if (memcmp(d, dm, 16) != 0 || memcmp(d, do_, 16) != 0) return 0;
++    uint32_t channels = d[1];
++    int mul_scalar = 0, add_scalar = 0;
++    float *mv = load_broadcast_constant(ctx, mul_ti, channels, &mul_scalar);
++    float *av = load_broadcast_constant(ctx, add_ti, channels, &add_scalar);
++    if (!mv || !av) {
++        free(mv);
++        free(av);
++        return 0;
++    }
++
++    uint32_t in_avail = 0, out_avail = 0;
++    uint8_t *in_base = tensor_base(ctx, data_ti, &in_avail);
++    uint8_t *out_base = tensor_base(ctx, out_ti, &out_avail);
++    uint64_t need = tensor_byte_size(ctx, data_ti, d);
++    if (!in_base || !out_base || need == 0 || need > in_avail || need > out_avail) {
++        free(mv);
++        free(av);
++        return -1;
++    }
++
++    sync_tensor_range(ctx, data_ti, 2);
++    const uint16_t *src = (const uint16_t *)in_base;
++    uint16_t *dst = (uint16_t *)out_base;
++    uint32_t groups = (channels + 7) / 8;
++    uint64_t hw_n = (uint64_t)d[2] * d[3];
++#define FUSED_MUL_ADD_LANE(L) do {                                             \
++        dp[L] = f32_to_f16_bits(g_f16_to_f32[sp[L]] * mval[L] + aval[L]);      \
++    } while (0)
++    if ((channels & 7) == 0 && mul_scalar && add_scalar) {
++        float mval = mv[0], aval = av[0];
++        uint64_t n16 = need / 2;
++        for (uint64_t i = 0; i < n16; i++)
++            dst[i] = f32_to_f16_bits(g_f16_to_f32[src[i]] * mval + aval);
++    } else {
++        for (uint32_t nn = 0; nn < d[0]; nn++) {
++            for (uint32_t g = 0; g < groups; g++) {
++                uint32_t cb = g * 8;
++                uint32_t lanes = ORKNN_MIN2(8, channels - cb);
++                float mval[8] = {0}, aval[8] = {0};
++                for (uint32_t l = 0; l < lanes; l++) {
++                    mval[l] = mul_scalar ? mv[0] : mv[cb + l];
++                    aval[l] = add_scalar ? av[0] : av[cb + l];
++                }
++                const uint16_t *sp = src + (uint64_t)(nn * groups + g) * hw_n * 8;
++                uint16_t *dp = dst + (uint64_t)(nn * groups + g) * hw_n * 8;
++                if (lanes == 8) {
++                    for (uint64_t hw = 0; hw < hw_n; hw++, sp += 8, dp += 8) {
++                        FUSED_MUL_ADD_LANE(0); FUSED_MUL_ADD_LANE(1);
++                        FUSED_MUL_ADD_LANE(2); FUSED_MUL_ADD_LANE(3);
++                        FUSED_MUL_ADD_LANE(4); FUSED_MUL_ADD_LANE(5);
++                        FUSED_MUL_ADD_LANE(6); FUSED_MUL_ADD_LANE(7);
++                    }
++                } else {
++                    for (uint64_t hw = 0; hw < hw_n; hw++, sp += 8, dp += 8) {
++                        for (uint32_t l = 0; l < lanes; l++)
++                            FUSED_MUL_ADD_LANE(l);
++                        for (uint32_t l = lanes; l < 8; l++) dp[l] = 0;
++                    }
++                }
++            }
++        }
++    }
++#undef FUSED_MUL_ADD_LANE
++    free(mv);
++    free(av);
++    sync_tensor_range(ctx, out_ti, 1);
++    ctx->cpu_skip_until = op + 1;
++    orknn_log(2, "cpu: op %u Mul+Add fused through op %u (%u channels)",
++              op, op + 1, channels);
++    return 1;
++}
++
++/* REC's CTC tail: Softmax [1,C,1,T] -> Transpose [T,C,1,1] -> planar
++ * Reshape [1,T,1,C].  Produce the final planar FP16 tensor directly while
++ * retaining the original per-frame max/exp/sum order and FP16 rounding. */
++static int try_fuse_softmax_tail(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    if (op + 2 >= m->op_count || !m->op_cpu[op + 1] || !m->op_cpu[op + 2])
++        return 0;
++    const struct orknn_op_info *si = &m->ops[op];
++    const struct orknn_op_info *ti = &m->ops[op + 1];
++    const struct orknn_op_info *ri = &m->ops[op + 2];
++    if (!type_is_softmax(si->type) || strcmp(ti->type, "Transpose") != 0 ||
++        !type_is_reshape(ri->type) || si->input_count < 1 ||
++        si->output_count != 1 || ti->output_count != 1 || ri->output_count != 1)
++        return 0;
++    if (orknn_op_attr_int(m, op, "axis", 1) != 1) return 0;
++
++    uint32_t in_ti = si->input_tensors[0];
++    uint32_t mid = si->output_tensors[0];
++    uint32_t trans = ti->output_tensors[0];
++    uint32_t out_ti = ri->output_tensors[0];
++    if (ti->input_tensors[0] != mid || ri->input_tensors[0] != trans ||
++        !tensor_only_consumed_by(m, mid, op + 1) ||
++        !tensor_only_consumed_by(m, trans, op + 2))
++        return 0;
++    const uint32_t *di = m->tensor_dims + in_ti * 4;
++    const uint32_t *dt = m->tensor_dims + trans * 4;
++    const uint32_t *do_ = m->tensor_dims + out_ti * 4;
++    uint32_t channels = di[1], frames = di[3];
++    if (di[0] != 1 || di[2] != 1 || frames == 0 || channels == 0 ||
++        dt[0] != frames || dt[1] != channels || dt[2] != 1 || dt[3] != 1 ||
++        do_[0] != 1 || do_[1] != frames || do_[2] != 1 || do_[3] != channels ||
++        tensor_format(ctx, in_ti) != TF_NC1HWC2 || tensor_c2(m, in_ti) != 8 ||
++        tensor_format(ctx, out_ti) != TF_PLANAR)
++        return 0;
++
++    /* Shapes alone are ambiguous when C == T.  Verify the Transpose perm's
++     * actual element strides: input W must advance by C and input C by 1 in
++     * the fused [T,C] output.  Singleton N/H axes may be permuted freely. */
++    int32_t perm[4] = {0, 1, 2, 3};
++    orknn_op_attr_list(m, op + 1, "perm", perm, 4);
++    uint64_t out_stride[4] = {
++        (uint64_t)dt[1] * dt[2] * dt[3],
++        (uint64_t)dt[2] * dt[3],
++        (uint64_t)dt[3],
++        1,
++    };
++    uint64_t axis_step[4] = {0, 0, 0, 0};
++    for (int k = 0; k < 4; k++) {
++        int p = perm[k];
++        if (p < 0 || p > 3) p = k;
++        axis_step[p] = out_stride[k];
++    }
++    if (axis_step[3] != channels || axis_step[1] != 1)
++        return 0;
++
++    uint32_t out_avail = 0;
++    uint8_t *out_base = tensor_base(ctx, out_ti, &out_avail);
++    uint64_t need_out = (uint64_t)channels * frames * 2;
++    if (!out_base || need_out > out_avail) return -1;
++
++    sync_tensor_range(ctx, in_ti, 2);
++    char *err = NULL;
++    float *v = tensor_load(ctx, in_ti, di, &err);
++    if (!v) return -1;
++    uint16_t *dst = (uint16_t *)out_base;
++    for (uint32_t w = 0; w < frames; w++) {
++        float mx = v[w];
++        for (uint32_t c = 1; c < channels; c++) {
++            float x = v[(uint64_t)c * frames + w];
++            if (x > mx) mx = x;
++        }
++        float sum = 0.0f;
++        for (uint32_t c = 0; c < channels; c++) {
++            uint64_t off = (uint64_t)c * frames + w;
++            float e = fast_expf(v[off] - mx);
++            v[off] = e;
++            sum += e;
++        }
++        float inv = 1.0f / sum;
++        uint16_t *out = dst + (uint64_t)w * channels;
++        for (uint32_t c = 0; c < channels; c++)
++            out[c] = f32_to_f16_bits(v[(uint64_t)c * frames + w] * inv);
++    }
++    free(v);
++    sync_tensor_range(ctx, out_ti, 1);
++    ctx->cpu_skip_until = op + 2;
++    orknn_log(2, "cpu: op %u Softmax+Transpose+Reshape fused through op %u",
++              op, op + 2);
++    return 1;
++}
++
++static int try_cpu_fusions(struct orknn_context *ctx, uint32_t op)
++{
++    const char *off;
++    off = getenv("ORKNN_FUSE_BINARY");
++    if (!(off && strcmp(off, "0") == 0)) {
++        int ret = try_fuse_mul_add(ctx, op);
++        if (ret != 0) return ret;
++    }
++    off = getenv("ORKNN_FUSE_SOFTMAX");
++    if (off && strcmp(off, "0") == 0) return 0;
++    return try_fuse_softmax_tail(ctx, op);
++}
++
++int orknn_cpu_run_op(struct orknn_context *ctx, uint32_t op)
++{
++    struct orknn_model *m = &ctx->model;
++    if (!m->ops || op >= m->op_count) return -1;
++    const struct orknn_op_info *oi = &m->ops[op];
++    const char *t = oi->type;
++    if (op != 0 && op <= ctx->cpu_skip_until) {
++        orknn_log(2, "cpu: op %u %s already produced by fusion", op, t);
++        return orknn_cpu_record_outputs(ctx, op);
++    }
++    int fused = try_cpu_fusions(ctx, op);
++    if (fused != 0) {
++        if (fused < 0) return -1;
++        return orknn_cpu_record_outputs(ctx, op);
++    }
++    for (uint32_t k = 0; k < oi->input_count; k++)
++        sync_tensor_range(ctx, oi->input_tensors[k], 2);
++    int ret;
++    if (strcmp(t, "Transpose") == 0) {
++        ret = run_transpose(ctx, op);
++    } else if (type_is_softmax(t)) {
++        ret = run_softmax(ctx, op);
++    } else if (type_is_reshape(t)) {
++        ret = run_reshape(ctx, op);
++    } else if (strcmp(t, "Split") == 0) {
++        ret = run_split(ctx, op);
++    } else if (strcmp(t, "Concat") == 0) {
++        ret = run_concat(ctx, op);
++    } else if (type_is_binary(t)) {
++        ret = run_binary(ctx, op, t[0] == 'S' ? 0 : t[0] == 'A' ? 1 :
++                         t[0] == 'M' && t[1] == 'u' ? 2 :
++                         t[0] == 'D' ? 3 : t[0] == 'M' && t[1] == 'a' ? 4 : 5);
++    } else if (type_is_unary(t)) {
++        ret = run_unary(ctx, op);
++    } else if (type_is_pointwise_conv(t)) {
++        ret = run_conv1x1(ctx, op);
++    } else if (strcmp(t, "exSDPAttention") == 0) {
++        ret = run_attention(ctx, op);
++    } else if (strncmp(t, "exMatMul", 8) == 0) {
++        ret = run_matmul(ctx, op);
++    } else {
++        orknn_log(0, "cpu: op %u %s has no CPU implementation", op, t);
++        return -1;
++    }
++    for (uint32_t k = 0; k < oi->output_count; k++)
++        sync_tensor_range(ctx, oi->output_tensors[k], 1);
++    orknn_log(ret ? 0 : 2, "cpu: op %u %s -> %s", op, t, ret ? "FAILED" : "ok");
++    if (!ret)
++        ret = orknn_cpu_record_outputs(ctx, op);
++    return ret;
++}
+diff --git a/openrknn/src/openrknn_drm.c b/openrknn/src/openrknn_drm.c
+index bad63dc..dded0db 100644
+--- a/openrknn/src/openrknn_drm.c
++++ b/openrknn/src/openrknn_drm.c
+@@ -235,24 +235,30 @@ void orknn_bo_destroy(int fd, struct orknn_bo *bo)
+     }
+ }
+ 
+-int orknn_bo_sync_to_device(int fd, struct orknn_bo *bo)
++int orknn_bo_sync_range(int fd, struct orknn_bo *bo, uint64_t offset,
++                        uint64_t size, uint32_t flags)
+ {
++    if (!bo || !bo->obj_addr || bo->size == 0 || offset >= bo->size)
++        return 0;
++    if (size == 0 || offset + size > bo->size)
++        size = bo->size - offset;
+     struct rknpu_mem_sync ms = {
+-        .flags = 1, /* TO_DEVICE */
++        .flags = flags,
+         .obj_addr = bo->obj_addr,
+-        .size = bo->size,
++        .offset = offset,
++        .size = size,
+     };
+     return ioctl(fd, DRM_IOCTL_RKNPU_MEM_SYNC, &ms);
+ }
+ 
++int orknn_bo_sync_to_device(int fd, struct orknn_bo *bo)
++{
++    return orknn_bo_sync_range(fd, bo, 0, bo ? bo->size : 0, 1);
++}
++
+ int orknn_bo_sync_from_device(int fd, struct orknn_bo *bo)
+ {
+-    struct rknpu_mem_sync ms = {
+-        .flags = 2, /* FROM_DEVICE */
+-        .obj_addr = bo->obj_addr,
+-        .size = bo->size,
+-    };
+-    return ioctl(fd, DRM_IOCTL_RKNPU_MEM_SYNC, &ms);
++    return orknn_bo_sync_range(fd, bo, 0, bo ? bo->size : 0, 2);
+ }
+ 
+ /* ======================================================================
+@@ -316,7 +322,7 @@ int orknn_npu_submit(int fd, struct orknn_bo *task_bo,
+ 
+     struct rknpu_submit sub = {
+         .flags = seg->flags | RKNPU_JOB_BLOCK,
+-        .timeout = 6000,
++        .timeout = getenv("ORKNN_TIMEOUT_MS") ? (uint32_t)strtoul(getenv("ORKNN_TIMEOUT_MS"), NULL, 0) : 6000,
+         .task_start = eff_task_start,
+         .task_number = eff_task_number,
+         .task_obj_addr = task_bo->obj_addr,
+@@ -331,7 +337,28 @@ int orknn_npu_submit(int fd, struct orknn_bo *task_bo,
+         },
+     };
+ 
+-    int ret;
++    int ret = 0;
++    const char *sub_one = getenv("ORKNN_SUBMIT_ONE");
++    if (sub_one && strcmp(sub_one, "0") != 0) {
++        for (uint32_t i = eff_task_start; i < eff_task_start + eff_task_number; i++) {
++            struct rknpu_submit one = sub;
++            one.task_start = i;
++            one.task_number = 1;
++            for (int j = 0; j < 5; j++) {
++                one.subcore_task[j].task_start = i;
++                one.subcore_task[j].task_number = 1;
++            }
++            do {
++                ret = ioctl(fd, DRM_IOCTL_RKNPU_SUBMIT, &one);
++            } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++            if (ret) {
++                orknn_log(0, "drm: ONE-TASK SUBMIT failed at %u: %s",
++                          i, strerror(errno));
++                break;
++            }
++        }
++        return ret;
++    }
+     do {
+         ret = ioctl(fd, DRM_IOCTL_RKNPU_SUBMIT, &sub);
+     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+@@ -359,7 +386,7 @@ int orknn_npu_submit_multicore(int fd, struct orknn_bo *task_bo,
+ {
+     struct rknpu_submit sub = {
+         .flags = msub->flags | RKNPU_JOB_BLOCK,
+-        .timeout = 6000,
++        .timeout = getenv("ORKNN_TIMEOUT_MS") ? (uint32_t)strtoul(getenv("ORKNN_TIMEOUT_MS"), NULL, 0) : 6000,
+         .task_obj_addr = task_bo->obj_addr,
+         .core_mask = msub->mask,
+         .fence_fd = -1,
+@@ -402,7 +429,32 @@ int orknn_npu_submit_multicore(int fd, struct orknn_bo *task_bo,
+         sub.subcore_task[4].task_number = msub->subcore[2].sc_count;
+     }
+ 
+-    int ret;
++    int ret = 0;
++    const char *sub_one = getenv("ORKNN_SUBMIT_ONE");
++    if (sub_one && strcmp(sub_one, "0") != 0) {
++        for (int c = 0; c < (int)msub->n_cores; c++) {
++            uint32_t start = msub->subcore[c].sc_start;
++            uint32_t count = msub->subcore[c].sc_count;
++            for (uint32_t i = start; i < start + count; i++) {
++                struct rknpu_submit one = sub;
++                one.core_mask = 1u << c;
++                one.task_start = i;
++                one.task_number = 1;
++                memset(one.subcore_task, 0, sizeof(one.subcore_task));
++                one.subcore_task[0].task_start = i;
++                one.subcore_task[0].task_number = 1;
++                do {
++                    ret = ioctl(fd, DRM_IOCTL_RKNPU_SUBMIT, &one);
++                } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++                if (ret) {
++                    orknn_log(0, "drm: ONE-TASK MULTICORE SUBMIT failed "
++                              "core%d task %u: %s", c, i, strerror(errno));
++                    return ret;
++                }
++            }
++        }
++        return ret;
++    }
+     do {
+         ret = ioctl(fd, DRM_IOCTL_RKNPU_SUBMIT, &sub);
+     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+diff --git a/openrknn/src/openrknn_input.c b/openrknn/src/openrknn_input.c
+index a165306..97956d7 100644
+--- a/openrknn/src/openrknn_input.c
++++ b/openrknn/src/openrknn_input.c
+@@ -30,17 +30,28 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+             if (copy_size > bo->size)
+                 copy_size = bo->size;
+             memcpy(bo->map, inputs[i].buf, copy_size);
+-        } else if (ti->n_dims == 4 && ti->fmt == RKNN_TENSOR_NHWC) {
+-            /* NHWC → NC1HWC2 layout transform.
+-             * Input dims (NHWC order): [N, H, W, C]
+-             * NPU native (NC1HWC2): [N, C1, H, W_pad, c2] where c2 is taken
+-             * from the model's native_dims (set by FB f[3]). For RGB inputs
+-             * the proxy uses c2=3 (tight RGB packing), not c2=16 — using
+-             * c2=16 here would mismatch the proxy's regcmd byte offsets and
+-             * cause the NPU to read garbage from padding slots. The c2 we
+-             * pick here MUST match what the regcmd was generated for. */
+-            uint32_t N = ti->dims[0], H = ti->dims[1];
+-            uint32_t W = ti->dims[2], C = ti->dims[3];
++        } else if (ti->n_dims == 4 &&
++                   (ti->fmt == RKNN_TENSOR_NHWC || ti->fmt == RKNN_TENSOR_NCHW)) {
++            /* User layout → NC1HWC2 transform.
++             * NHWC input dims: [N, H, W, C]; NCHW dims: [N, C, H, W]
++             * (dims are stored in the model's declared order — see
++             * openrknn_model.c). NPU native (NC1HWC2): [N, C1, H, W_pad, c2]
++             * where c2 is taken from the model's native_dims (set by FB f[3]).
++             * For RGB inputs the proxy uses c2=3 (tight RGB packing), not
++             * c2=16 — using c2=16 here would mismatch the proxy's regcmd byte
++             * offsets and cause the NPU to read garbage from padding slots.
++             * The c2 we pick here MUST match what the regcmd was generated
++             * for. */
++            uint32_t N = ti->dims[0];
++            uint32_t H, W, C;
++            uint32_t s_n, s_h, s_w, s_c; /* source element strides */
++            if (ti->fmt == RKNN_TENSOR_NHWC) {
++                H = ti->dims[1]; W = ti->dims[2]; C = ti->dims[3];
++                s_n = H * W * C; s_h = W * C; s_w = C; s_c = 1;
++            } else {
++                C = ti->dims[1]; H = ti->dims[2]; W = ti->dims[3];
++                s_n = C * H * W; s_c = H * W; s_h = W; s_w = 1;
++            }
+             uint32_t c2 = (ti->native_n_dims >= 5 && ti->native_dims[4] > 0)
+                           ? ti->native_dims[4] : 16;
+             uint32_t C1 = (C + c2 - 1) / c2;
+@@ -50,9 +61,15 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+              * fall back to W. */
+             uint32_t W_pad = W;
+             uint32_t row_count = N * C1 * H * c2;
+-            if (row_count > 0 && ti->native_size >= row_count * W) {
+-                uint32_t cand = ti->native_size / row_count;
+-                if (cand >= W && cand * row_count <= bo->size)
++            /* native_size is in bytes; the layout math below counts elements.
++             * For FP16 divide by 2 first, otherwise W_pad comes out doubled
++             * (OBB's 640x640x3 input was written with a 1280-element row
++             * stride, leaving every second 3840-byte row untouched). */
++            uint32_t elem_size = (ti->type == RKNN_TENSOR_FLOAT16) ? 2 : 1;
++            uint32_t native_elems = ti->native_size / elem_size;
++            if (row_count > 0 && native_elems >= row_count * W) {
++                uint32_t cand = native_elems / row_count;
++                if (cand >= W && cand * row_count * elem_size <= bo->size)
+                     W_pad = cand;
+             }
+ 
+@@ -98,7 +115,7 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+                             for (uint32_t c = 0; c < C; c++) {
+                                 uint32_t c1 = c / c2;
+                                 uint32_t c2_idx = c % c2;
+-                                uint32_t src_off = ((n * H + h) * W + w) * C + c;
++                                uint32_t src_off = n * s_n + h * s_h + w * s_w + c * s_c;
+                                 uint32_t dst_off = ((n * C1 + c1) * H + h) * W_pad * c2 + w * c2 + c2_idx;
+                                 dst[dst_off] = src[src_off];
+                             }
+@@ -117,7 +134,7 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+                             for (uint32_t c = 0; c < C; c++) {
+                                 uint32_t c1 = c / c2;
+                                 uint32_t c2_idx = c % c2;
+-                                uint32_t src_off = ((n * H + h) * W + w) * C + c;
++                                uint32_t src_off = n * s_n + h * s_h + w * s_w + c * s_c;
+                                 uint32_t dst_off = ((n * C1 + c1) * H + h) * W_pad * c2 + w * c2 + c2_idx;
+ 
+                                 float val = fsrc[src_off];
+@@ -138,7 +155,7 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+                             for (uint32_t c = 0; c < C; c++) {
+                                 uint32_t c1 = c / c2;
+                                 uint32_t c2_idx = c % c2;
+-                                uint32_t src_off = ((n * H + h) * W + w) * C + c;
++                                uint32_t src_off = n * s_n + h * s_h + w * s_w + c * s_c;
+                                 uint32_t dst_off = ((n * C1 + c1) * H + h) * W_pad * c2 + w * c2 + c2_idx;
+                                 /* RKNN convention: uint8 → int8 = subtract 128 (zp offset) */
+                                 dst[dst_off] = (uint8_t)(src[src_off] + (uint8_t)ti->zp);
+@@ -146,6 +163,56 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+                         }
+                     }
+                 }
++            } else if (inputs[i].type == RKNN_TENSOR_UINT8 &&
++                       ti->type == RKNN_TENSOR_FLOAT16) {
++                /* uint8 NHWC → FP16 NHWC with the model's mean/std.
++                 * Precompute per-channel 256-entry uint8->FP16 LUT so a
++                 * 640x640x3 image needs zero per-pixel float divides or
++                 * softfloat fcvt calls under emulation. */
++                uint16_t lut[4][256];
++                uint32_t nlut = C < 4 ? C : 4;
++                for (uint32_t c = 0; c < nlut; c++) {
++                    float mean = m->input_attr_valid ? m->input_attr_mean[c] : 0.0f;
++                    float std = m->input_attr_valid ? m->input_attr_std[c] : 1.0f;
++                    if (std == 0.0f) std = 1.0f;
++                    float inv_std = 1.0f / std;
++                    for (int v = 0; v < 256; v++) {
++                        __fp16 hp = (__fp16)(((float)v - mean) * inv_std);
++                        memcpy(&lut[c][v], &hp, 2);
++                    }
++                }
++                uint16_t *dst16 = (uint16_t *)dst;
++                if (C == 3 && c2 == 3 && W == W_pad &&
++                    s_c == 1 && s_w == 3 && s_h == W * 3 && s_n == H * W * 3) {
++                    uint64_t npix = (uint64_t)N * H * W;
++                    const uint8_t *sp = src;
++                    uint16_t *dp = dst16;
++                    const uint16_t *l0 = lut[0], *l1 = lut[1], *l2 = lut[2];
++                    for (uint64_t p = 0; p < npix; p++, sp += 3, dp += 3) {
++                        dp[0] = l0[sp[0]];
++                        dp[1] = l1[sp[1]];
++                        dp[2] = l2[sp[2]];
++                    }
++                } else {
++                    for (uint32_t n = 0; n < N; n++) {
++                        for (uint32_t h = 0; h < H; h++) {
++                            for (uint32_t w = 0; w < W; w++) {
++                                for (uint32_t c = 0; c < C; c++) {
++                                    uint32_t c1 = c / c2;
++                                    uint32_t c2_idx = c % c2;
++                                    uint32_t src_off = n * s_n + h * s_h + w * s_w + c * s_c;
++                                    uint32_t dst_off = ((n * C1 + c1) * H + h) * W_pad * c2 + w * c2 + c2_idx;
++                                    if (c < 4) {
++                                        dst16[dst_off] = lut[c][src[src_off]];
++                                    } else {
++                                        __fp16 hp = (__fp16)(float)src[src_off];
++                                        memcpy(&dst16[dst_off], &hp, 2);
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
+             } else {
+                 orknn_log(0, "input: unsupported type conversion: user=%d model=%d",
+                           inputs[i].type, ti->type);
+@@ -157,10 +224,32 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+              * them from the vendor's dump via proxy_input_cache; that
+              * code path is gone. */
+         } else {
+-            /* Non-4D or non-NHWC: direct copy */
++            /* Non-4D or non-NHWC input (a vector such as SplitNet's ink_w).
++             * An FP16 model stores its elements as FP16: float32 user data
++             * is converted element by element, uint8 like the image input
++             * of the same model (mean/std of the first input only), other
++             * types are copied raw. */
++            uint32_t n = ti->n_elems ? ti->n_elems : 0;
+             uint32_t copy_size = inputs[i].size;
+             if (copy_size > bo->size) copy_size = bo->size;
+-            memcpy(bo->map, inputs[i].buf, copy_size);
++            int user_f32 = (inputs[i].type == RKNN_TENSOR_FLOAT32);
++            int user_u8 = (inputs[i].type == RKNN_TENSOR_UINT8);
++            if (ti->type == RKNN_TENSOR_FLOAT16 && n > 0 && 2 * n <= bo->size &&
++                (user_f32 || user_u8)) {
++                uint32_t avail = inputs[i].size / (user_f32 ? 4 : 1);
++                if (n > avail) n = avail;
++                const float *fsrc = (const float *)inputs[i].buf;
++                const uint8_t *usrc = (const uint8_t *)inputs[i].buf;
++                float mean = (idx == 0 && m->input_attr_valid) ? m->input_attr_mean[0] : 0.0f;
++                float std = (idx == 0 && m->input_attr_valid) ? m->input_attr_std[0] : 1.0f;
++                if (std == 0.0f) std = 1.0f;
++                __fp16 *dst16 = (__fp16 *)bo->map;
++                for (uint32_t e = 0; e < n; e++)
++                    dst16[e] = (__fp16)(user_f32 ? fsrc[e] : ((float)usrc[e] - mean) / std);
++                orknn_log(2, "inputs_set: input[%u] %u elements -> FP16", idx, n);
++            } else {
++                memcpy(bo->map, inputs[i].buf, copy_size);
++            }
+         }
+ 
+         orknn_bo_sync_to_device(ctx->npu_fd, bo);
+@@ -169,9 +258,13 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+          * at the subgraph input tensor's f[13] offset. The vendor's regcmd
+          * template reads input from the activation BO, not a separate BO. */
+         if (ctx->unified_act && ctx->activation_bo.map && m->tensor_offsets) {
+-            /* Find subgraph input tensor index from the input-consuming op */
++            /* Subgraph input tensor of THIS input: the first one is the
++             * input-consuming op's primary input, a further one (SplitNet's
++             * ink_w) has its own slot behind it. */
+             uint32_t sg_in_tidx = 0;
+-            if (m->ops && m->input_consuming_op_idx < m->op_count) {
++            if (m->sg_input_tensor_idx && idx < m->n_inputs)
++                sg_in_tidx = m->sg_input_tensor_idx[idx];
++            if (!sg_in_tidx && m->ops && m->input_consuming_op_idx < m->op_count) {
+                 const struct orknn_op_info *ico = &m->ops[m->input_consuming_op_idx];
+                 if (ico->input_count > 0)
+                     sg_in_tidx = ico->input_tensors[0];
+@@ -182,8 +275,9 @@ int orknn_own_inputs_set(struct orknn_context *ctx, uint32_t n_inputs,
+             if (act_off + copy_size <= ctx->activation_bo.size) {
+                 memcpy((uint8_t *)ctx->activation_bo.map + act_off,
+                        bo->map, copy_size);
+-                orknn_bo_sync_to_device(ctx->npu_fd, &ctx->activation_bo);
+-                orknn_log(1, "inputs_set: unified copy %u bytes -> act+0x%x",
++                orknn_bo_sync_range(ctx->npu_fd, &ctx->activation_bo,
++                                    act_off, copy_size, 1);
++                orknn_log(2, "inputs_set: unified copy %u bytes -> act+0x%x",
+                           copy_size, act_off);
+             }
+         }
+diff --git a/openrknn/src/openrknn_memory.c b/openrknn/src/openrknn_memory.c
+index 8c32af5..a64bf53 100644
+--- a/openrknn/src/openrknn_memory.c
++++ b/openrknn/src/openrknn_memory.c
+@@ -130,17 +130,25 @@ int orknn_alloc_model_bos(struct orknn_context *ctx)
+     if (act_size < 1048576) act_size = 1048576;
+     act_size = ALIGN_UP(act_size, 4096);
+     /* Auto-detect FP16 transformer models: if the model has FP16 input
+-     * and exNorm ops, enable unified activation BO (vendor's 3-BO layout)
+-     * and multiply activation size by 3 to match vendor's ~28MB BO. */
++     * and attention ops, enable unified activation BO (vendor's 3-BO
++     * layout) and multiply activation size by 3 to match vendor's ~28MB
++     * BO. Attention (exSDPAttention) is the required signature — exNorm
++     * alone must NOT trigger this: PaddleOCR REC is an FP16 CNN with
++     * exNorm layers, and unified_act's post-CONV REFORMAT src reroute
++     * (openrknn_run.c 0x5018) poisons every conv→reformat chain there. */
+     int is_fp16_transformer = 0;
+     if (m->n_inputs > 0 && m->inputs[0].type == 1 /* FP16 */ && m->ops) {
+-        for (uint32_t i = 0; i < m->op_count; i++) {
+-            if (strncmp(m->ops[i].type, "exNorm", 6) == 0 ||
+-                strncmp(m->ops[i].type, "exSDPAttention", 14) == 0) {
+-                is_fp16_transformer = 1;
+-                break;
+-            }
++        /* A real transformer stacks attention layers (SmolVLM: dozens).
++         * PaddleOCR REC is also an FP16 CNN with exSDPAttention ops — its
++         * SVTR decoder lowers to exactly 2 — and unified mode's post-CONV
++         * REFORMAT reroute poisons its conv→reformat chains. Require a
++         * real attention stack (>= 4) before enabling the 3-BO layout. */
++        uint32_t attn_count = 0;
++        for (uint32_t i = 0; i < m->op_count && attn_count < 4; i++) {
++            if (strncmp(m->ops[i].type, "exSDPAttention", 14) == 0)
++                attn_count++;
+         }
++        is_fp16_transformer = (attn_count >= 4);
+     }
+     /* Dev override: ORKNN_ACT_SIZE_MULT=N forces a specific multiplier. */
+     const char *mult_env = getenv("ORKNN_ACT_SIZE_MULT");
+@@ -159,6 +167,39 @@ int orknn_alloc_model_bos(struct orknn_context *ctx)
+         }
+         ctx->unified_act = 1;
+     }
++    /* The auto-detect is a heuristic: CNN models with a couple of attention
++     * ops at the tail (PaddleOCR REC's SVTR decoder lowers to exSDPAttention)
++     * also match it, and unified mode's post-CONV REFORMAT src reroute
++     * poisons their conv→reformat chains. ORKNN_NO_UNIFIED_ACT=1 forces the
++     * classic 4-BO layout (input/act/output BOs separate). */
++    if (getenv("ORKNN_NO_UNIFIED_ACT")) {
++        ctx->unified_act = 0;
++        orknn_log(1, "memory: unified activation BO disabled by "
++                     "ORKNN_NO_UNIFIED_ACT");
++    }
++    /* The template scan is an estimate; the FB memory plan is exact. A
++     * tensor whose offset plus native size exceeds the estimate would be
++     * written past the BO into the next buffer (the task BO), so grow the
++     * BO until it covers the whole plan. */
++    if (m->tensor_offsets && m->tensor_sizes) {
++        uint32_t plan_end = 0;
++
++        for (uint32_t ti = 0; ti < m->tensor_count; ti++) {
++            uint32_t off = m->tensor_offsets[ti];
++            uint32_t end;
++
++            if (!off || off >= ACT_OFF_SANITY_MAX)
++                continue;
++            end = off + m->tensor_sizes[ti];
++            if (end > off && end > plan_end)
++                plan_end = end;
++        }
++        if (plan_end > act_size) {
++            orknn_log(1, "memory: activation size %u below memory plan end "
++                         "%u, growing", act_size, plan_end);
++            act_size = ALIGN_UP(plan_end, 4096);
++        }
++    }
+     orknn_log(1, "memory: activation size: scan=%u+largest_io=%u "
+                  "sentinels=%u -> %u",
+               max_act_off, largest_io, scan_sentinels, act_size);
+diff --git a/openrknn/src/openrknn_model.c b/openrknn/src/openrknn_model.c
+index ee9c100..060e709 100644
+--- a/openrknn/src/openrknn_model.c
++++ b/openrknn/src/openrknn_model.c
+@@ -606,6 +606,9 @@ static void parse_fb_operators(const uint8_t *fb, struct orknn_model *m)
+     if (n_ops == 0 || n_ops > 4096) return;
+ 
+     struct orknn_op_info *ops = calloc(n_ops, sizeof(*ops));
++    const uint8_t **op_params = calloc(n_ops, sizeof(*op_params));
++    uint32_t *op_param_len = calloc(n_ops, sizeof(*op_param_len));
++    uint8_t *op_attr8 = calloc(n_ops, sizeof(*op_attr8));
+     if (!ops) return;
+ 
+     for (uint32_t i = 0; i < n_ops; i++) {
+@@ -613,6 +616,8 @@ static void parse_fb_operators(const uint8_t *fb, struct orknn_model *m)
+         ops[i].implicit_bs_tidx = UINT32_MAX;
+         ops[i].softmax_rmax_tidx = UINT32_MAX;
+         ops[i].softmax_rsum_tidx = UINT32_MAX;
++        ops[i].exnorm_rm_wt_tidx = UINT32_MAX;
++        ops[i].exnorm_inv_wt_tidx = UINT32_MAX;
+     }
+ 
+     for (uint32_t i = 0; i < n_ops; i++) {
+@@ -622,6 +627,28 @@ static void parse_fb_operators(const uint8_t *fb, struct orknn_model *m)
+         uint32_t f1 = orknn_fb_field(fb, op, 1);
+         if (f1) orknn_fb_string(fb, f1, ops[i].type, sizeof(ops[i].type));
+ 
++        /* f[9] = the op's parameter blob (attributes such as Transpose's
++         * perm or Softmax's axis). Points into m->file_data, which
++         * outlives the context; decoded by openrknn_cpu.c. */
++        uint32_t f9 = orknn_fb_field(fb, op, 9);
++        if (f9 && op_params && op_param_len) {
++            uint32_t blen = 0;
++            const uint8_t *bytes = orknn_fb_bytes(fb, f9, &blen);
++            if (bytes && blen) {
++                op_params[i] = bytes;
++                op_param_len[i] = blen;
++            }
++        }
++
++        /* f[8] = inline attribute bytes (first byte: Concat/Split axis). */
++        uint32_t f8 = orknn_fb_field(fb, op, 8);
++        if (f8 && op_attr8) {
++            uint32_t alen = 0;
++            const uint8_t *abytes = orknn_fb_bytes(fb, f8, &alen);
++            if (abytes && alen)
++                op_attr8[i] = abytes[0];
++        }
++
+         uint32_t f4 = orknn_fb_field(fb, op, 4);
+         if (f4) {
+             uint32_t vec = orknn_fb_follow(fb, f4);
+@@ -771,12 +798,61 @@ static void parse_fb_operators(const uint8_t *fb, struct orknn_model *m)
+                           ops[i].softmax_rsum_tidx);
+             }
+         }
++
++        /* exNorm broadcast kernels, same naming rule:
++         *   `{output[0].name}_reduce_mean_output_weight*`
++         *   `{output[0].name}_invsqrt_output_weight*` */
++        for (uint32_t i = 0; i < n_ops; i++) {
++            if (strncmp(ops[i].type, "exNorm", 6) != 0) continue;
++            if (ops[i].output_count == 0) continue;
++            uint32_t out0 = ops[i].output_tensors[0];
++            if (out0 >= n_tensors) continue;
++            uint32_t out0_tbl = orknn_fb_vec_at(fb, tensors_fpos, out0);
++            if (!out0_tbl) continue;
++            uint32_t out0_name_f = orknn_fb_field(fb, out0_tbl, 5);
++            if (!out0_name_f) continue;
++            char out0_name[128];
++            orknn_fb_string(fb, out0_name_f, out0_name, sizeof(out0_name));
++            size_t prefix_len = strlen(out0_name);
++            if (prefix_len == 0) continue;
++            for (uint32_t t = 0; t < n_tensors; t++) {
++                uint32_t tbl = orknn_fb_vec_at(fb, tensors_fpos, t);
++                if (!tbl) continue;
++                uint32_t name_f = orknn_fb_field(fb, tbl, 5);
++                if (!name_f) continue;
++                char name[128];
++                orknn_fb_string(fb, name_f, name, sizeof(name));
++                if (strncmp(name, out0_name, prefix_len) != 0) continue;
++                if (name[prefix_len] != '_') continue;
++                const char *suffix = name + prefix_len + 1;
++                if (strstr(suffix, "reduce_mean_output_weight") &&
++                    ops[i].exnorm_rm_wt_tidx == UINT32_MAX) {
++                    ops[i].exnorm_rm_wt_tidx = t;
++                } else if (strstr(suffix, "invsqrt_output_weight") &&
++                           ops[i].exnorm_inv_wt_tidx == UINT32_MAX) {
++                    ops[i].exnorm_inv_wt_tidx = t;
++                }
++                if (ops[i].exnorm_rm_wt_tidx != UINT32_MAX &&
++                    ops[i].exnorm_inv_wt_tidx != UINT32_MAX)
++                    break;
++            }
++            orknn_log(1, "model: op[%u] %s broadcast wt rm=%u inv=%u",
++                      i, ops[i].type, ops[i].exnorm_rm_wt_tidx,
++                      ops[i].exnorm_inv_wt_tidx);
++        }
+     }
+ 
+     m->ops = ops;
+     m->op_count = n_ops;
+-
+-    orknn_log(1, "model: parsed %u operators from subgraph", n_ops);
++    m->op_params = op_params;
++    m->op_param_len = op_param_len;
++    m->op_attr8 = op_attr8;
++
++    uint32_t n_params = 0;
++    for (uint32_t i = 0; i < n_ops; i++)
++        if (op_param_len && op_param_len[i]) n_params++;
++    orknn_log(1, "model: parsed %u operators from subgraph (%u with params)",
++              n_ops, n_params);
+     for (uint32_t i = 0; i < n_ops && i < 8; i++) {
+         orknn_log(2, "model: op[%u] type=%s in=[%u,%u,%u] out=[%u]",
+                   i, ops[i].type,
+@@ -817,25 +893,79 @@ static void parse_fb_tensor_offsets(const uint8_t *fb, struct orknn_model *m)
+ 
+     uint32_t *offsets = calloc(n_tensors, sizeof(uint32_t));
+     uint32_t *weight_blob = calloc(n_tensors, sizeof(uint32_t));
+-    if (!offsets || !weight_blob) {
++    uint32_t *sizes = calloc(n_tensors, sizeof(uint32_t));
++    uint32_t *dims = calloc(n_tensors * 4, sizeof(uint32_t));
++    uint32_t *native = calloc(n_tensors * 6, sizeof(uint32_t));
++    uint8_t *native_n = calloc(n_tensors, sizeof(uint8_t));
++    uint8_t *dtype = calloc(n_tensors, sizeof(uint8_t));
++    if (!offsets || !weight_blob || !sizes || !dims || !native || !native_n ||
++        !dtype) {
+         free(offsets);
+         free(weight_blob);
++        free(sizes);
++        free(dims);
++        free(native);
++        free(native_n);
++        free(dtype);
+         return;
+     }
+-    for (uint32_t i = 0; i < n_tensors; i++)
++    for (uint32_t i = 0; i < n_tensors; i++) {
+         weight_blob[i] = 0xFFFFFFFFu; /* sentinel: not a weight */
++        dims[i * 4] = dims[i * 4 + 1] = dims[i * 4 + 2] = dims[i * 4 + 3] = 1;
++        native[i * 6 + 4] = 8;
++    }
+ 
+     uint32_t nonzero_off = 0, have_blob = 0;
+     int dump_fields = (getenv("ORKNN_DEBUG_FB_TENSORS") != NULL);
+     for (uint32_t i = 0; i < n_tensors; i++) {
+         uint32_t t = orknn_fb_vec_at(fb, tensors_fpos, i);
+         if (!t) continue;
++        /* f[0] low byte = type of the stored bytes (10 = FP16, 1 = FP32);
++         * only constants in the weight BO carry data in another format. */
++        uint32_t f0 = orknn_fb_field(fb, t, 0);
++        if (f0)
++            dtype[i] = (uint8_t)(orknn_fb_u32(fb, f0) & 0xff);
+         uint32_t f13 = orknn_fb_field(fb, t, 13);
+         if (f13) {
+             uint32_t v = orknn_fb_u32(fb, f13);
+             offsets[i] = v;
+             if (v) nonzero_off++;
+         }
++        /* f[12] = native byte size of the tensor storage. */
++        uint32_t f12 = orknn_fb_field(fb, t, 12);
++        if (f12)
++            sizes[i] = orknn_fb_u32(fb, f12);
++        /* f[4] = logical dims (NCHW for 4-D tensors); right-aligned into
++         * [N, C, H, W] so a 3-D [N, C, W] tensor gets H = 1. */
++        uint32_t f4 = orknn_fb_field(fb, t, 4);
++        if (f4) {
++            uint32_t vec = orknn_fb_follow(fb, f4);
++            uint32_t count = orknn_fb_u32(fb, vec);
++            if (count > 4) count = 4;
++            if (count == 3) {
++                /* [N, C, W]: H is implied 1, inserted before the last
++                 * entry (a plain right-align would read N as C). */
++                dims[i * 4 + 0] = orknn_fb_u32(fb, vec + 4);
++                dims[i * 4 + 1] = orknn_fb_u32(fb, vec + 8);
++                dims[i * 4 + 2] = 1;
++                dims[i * 4 + 3] = orknn_fb_u32(fb, vec + 12);
++            } else {
++                for (uint32_t k = 0; k < count; k++)
++                    dims[i * 4 + 4 - count + k] =
++                        orknn_fb_u32(fb, vec + 4 + k * 4);
++            }
++        }
++        /* f[3] = native dims: [N, C1, H, W, C2] for NC1HWC2 tensors, or
++         * [1, 1, 1, 1, K, IC_pad] for conv weights (6 entries). */
++        uint32_t f3 = orknn_fb_field(fb, t, 3);
++        if (f3) {
++            uint32_t vec = orknn_fb_follow(fb, f3);
++            uint32_t count = orknn_fb_u32(fb, vec);
++            if (count > 6) count = 6;
++            native_n[i] = (uint8_t)count;
++            for (uint32_t k = 0; k < count; k++)
++                native[i * 6 + k] = orknn_fb_u32(fb, vec + 4 + k * 4);
++        }
+         if (dump_fields) {
+             /* Dump fields 0..20 for RE diagnosis */
+             for (int fi = 0; fi <= 20; fi++) {
+@@ -867,7 +997,12 @@ static void parse_fb_tensor_offsets(const uint8_t *fb, struct orknn_model *m)
+     }
+ 
+     m->tensor_offsets = offsets;
++    m->tensor_sizes = sizes;
+     m->tensor_weight_blob = weight_blob;
++    m->tensor_dims = dims;
++    m->tensor_native = native;
++    m->tensor_native_n = native_n;
++    m->tensor_dtype = dtype;
+     m->tensor_count = n_tensors;
+ 
+     /* Flag tensors that are subgraph outputs. These land in output BOs
+@@ -1144,8 +1279,11 @@ static void extract_fb_tensors(const uint8_t *fb, uint32_t fb_size,
+     if (inputs_fpos) {
+         uint32_t vec = orknn_fb_follow(fb, inputs_fpos);
+         uint32_t n_in = orknn_fb_u32(fb, vec);
++        free(m->sg_input_tensor_idx);
++        m->sg_input_tensor_idx = calloc(m->n_inputs, sizeof(uint32_t));
+         for (uint32_t i = 0; i < n_in && i < m->n_inputs; i++) {
+             uint32_t tidx = orknn_fb_u32(fb, vec + 4 + i * 4);
++            if (m->sg_input_tensor_idx) m->sg_input_tensor_idx[i] = tidx;
+             extract_fb_tensor_info(fb, tensors_fpos, tidx, &m->inputs[i]);
+             orknn_log(2, "model: FB input[%u] (tensor %u): scale=%.6f zp=%d "
+                       "fmt=%d dims=%ux%ux%ux%u native_size=%u",
+@@ -1176,6 +1314,46 @@ static void extract_fb_tensors(const uint8_t *fb, uint32_t fb_size,
+     (void)fb_size;
+ }
+ 
++static int orknn_type_is_view(const char *t)
++{
++    return strcmp(t, "Reshape") == 0 || strcmp(t, "Flatten") == 0 ||
++           strcmp(t, "Squeeze") == 0 || strcmp(t, "Unsqueeze") == 0 ||
++           strcmp(t, "Identity") == 0;
++}
++
++uint32_t orknn_tensor_holder(const struct orknn_model *m, uint32_t ti)
++{
++    if (!m->ops || ti >= m->tensor_count) return ti;
++    for (int hops = 0; hops < 8; hops++) {
++        uint32_t producer = UINT32_MAX;
++        for (uint32_t i = 0; i < m->op_count && producer == UINT32_MAX; i++)
++            for (uint32_t k = 0; k < m->ops[i].output_count; k++)
++                if (m->ops[i].output_tensors[k] == ti) {
++                    producer = i;
++                    break;
++                }
++        if (producer == UINT32_MAX) return ti;
++        const struct orknn_op_info *oi = &m->ops[producer];
++        /* An op that executes (tasks in the stream, or a CPU op) gives its
++         * output a storage of its own; only a pure view shares its input. */
++        if (!orknn_type_is_view(oi->type) || oi->input_count == 0 ||
++            oi->task_count || (m->op_taskless && m->op_taskless[producer]) ||
++            (m->op_cpu && m->op_cpu[producer]))
++            return ti;
++        ti = oi->input_tensors[0];
++    }
++    return ti;
++}
++
++int orknn_input_index_of(const struct orknn_model *m, uint32_t ti)
++{
++    if (!m->sg_input_tensor_idx || ti >= m->tensor_count) return -1;
++    uint32_t holder = orknn_tensor_holder(m, ti);
++    for (uint32_t i = 0; i < m->n_inputs; i++)
++        if (m->sg_input_tensor_idx[i] == holder) return (int)i;
++    return -1;
++}
++
+ /* ======================================================================
+  * FB-derived segmentation — Task 9.3
+  *
+@@ -1937,6 +2115,9 @@ int orknn_own_init(struct orknn_context *ctx, void *model_buf, uint32_t size,
+             orknn_log(0, "model: failed to allocate DMA buffers");
+             return RKNN_ERR_MALLOC_FAIL;
+         }
++        if (ctx->own_flags & ORKNN_OWN_RUN) {
++            orknn_own_prepare_run(ctx);
++        }
+     }
+ 
+     /* Also init via proxy for cross-validation if available.
+diff --git a/openrknn/src/openrknn_output.c b/openrknn/src/openrknn_output.c
+index 27bc8e7..6880327 100644
+--- a/openrknn/src/openrknn_output.c
++++ b/openrknn/src/openrknn_output.c
+@@ -27,22 +27,18 @@ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+         struct orknn_tensor_info *ti = &m->outputs[idx];
+         struct orknn_bo *bo = &ctx->output_bos[idx];
+ 
+-        /* Sync output BO from device */
+-        orknn_bo_sync_from_device(ctx->npu_fd, bo);
+-        /* Also sync activation BO since output often lands there */
+-        orknn_bo_sync_from_device(ctx->npu_fd, &ctx->activation_bo);
+-
+-        /* Determine where to read the output from.
+-         * Discovered during init by signature match against proxy dumps:
+-         *   valid=0: not discovered, fall back to dedicated output BO
+-         *   valid=1: read from activation BO at act_output_offsets[idx]
+-         *   valid=2..N: read from output_bos[valid-2] at offset */
++        /* Sync only the actual output source range from device */
+         uint8_t *npu_output_src = (uint8_t *)bo->map;
+         if (idx < 16 && ctx->act_output_valid[idx]) {
+             uint8_t v = ctx->act_output_valid[idx];
+             if (v == 1) {
+-                /* Read from activation BO */
+-                orknn_bo_sync_from_device(ctx->npu_fd, &ctx->activation_bo);
++                /* Read from activation BO: sync only the slice for this output */
++                uint64_t sync_sz = ti->size_with_stride ? (uint64_t)ti->size_with_stride
++                                                        : (uint64_t)ti->n_elems * 4;
++                if (sync_sz < (uint64_t)ti->n_elems * 2)
++                    sync_sz = (uint64_t)ti->n_elems * 2;
++                orknn_bo_sync_range(ctx->npu_fd, &ctx->activation_bo,
++                                    ctx->act_output_offsets[idx], sync_sz, 2);
+                 npu_output_src = (uint8_t *)ctx->activation_bo.map + ctx->act_output_offsets[idx];
+                 orknn_log(2, "outputs_get: reading output[%u] from act+0x%x",
+                           idx, ctx->act_output_offsets[idx]);
+@@ -53,7 +49,11 @@ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+                 npu_output_src = (uint8_t *)ctx->output_bos[obo_idx].map + ctx->act_output_offsets[idx];
+                 orknn_log(2, "outputs_get: reading output[%u] from output_bos[%d]+0x%x",
+                           idx, obo_idx, ctx->act_output_offsets[idx]);
++            } else {
++                orknn_bo_sync_from_device(ctx->npu_fd, bo);
+             }
++        } else {
++            orknn_bo_sync_from_device(ctx->npu_fd, bo);
+         }
+ 
+         /* Debug: dump first 32 bytes of output BO */
+@@ -86,6 +86,58 @@ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+         uint8_t *src = npu_output_src;
+         uint8_t *dst = (uint8_t *)outputs[i].buf;
+ 
++        /* A model output that the runtime's CPU fallback produced lives at the
++         * output tensor's own storage, in the layout the fallback wrote: plain
++         * FP16 NCHW for a 3-D native tensor (the Reshape results), NC1HWC2
++         * atoms otherwise.  `src` may still point at the tensor a final
++         * Reshape reads (the discovery walks back through it). */
++        const uint16_t *cpu_src = NULL;
++        uint32_t cpu_src_bytes = 0;
++        int cpu_planar = 0;
++        if (ctx->model.sg_output_tensor_idx && idx < ctx->model.n_outputs &&
++            orknn_tensor_from_cpu_op(ctx, ctx->model.sg_output_tensor_idx[idx])) {
++            cpu_src = (const uint16_t *)orknn_cpu_tensor_base(
++                ctx, ctx->model.sg_output_tensor_idx[idx], &cpu_src_bytes);
++            cpu_planar = orknn_cpu_tensor_is_planar(
++                ctx, ctx->model.sg_output_tensor_idx[idx]);
++        }
++        int cpu_ok = cpu_src && cpu_src_bytes >= ti->n_elems * 2;
++        if (getenv("ORKNN_DEBUG_OUTPUT")) {
++            uint32_t mt = (ctx->model.sg_output_tensor_idx && idx < ctx->model.n_outputs) ?
++                          ctx->model.sg_output_tensor_idx[idx] : UINT32_MAX;
++            const uint32_t *dd = mt < m->tensor_count ? m->tensor_dims + mt * 4 : NULL;
++            orknn_log(0, "outputs_get: output[%u] sg_t=%u from_cpu=%d cpu_src=%p bytes=%u "
++                      "n_elems=%u n_dims=%u dims=%u,%u,%u,%u fmt=%d decl=%u,%u,%u,%u planar=%d",
++                      idx, mt, mt != UINT32_MAX ? orknn_tensor_from_cpu_op(ctx, mt) : -1,
++                      (const void *)cpu_src, cpu_src_bytes, ti->n_elems, ti->n_dims,
++                      ti->dims[0], ti->dims[1], ti->dims[2], ti->dims[3], (int)ti->fmt,
++                      dd ? dd[0] : 0, dd ? dd[1] : 0, dd ? dd[2] : 0, dd ? dd[3] : 0,
++                      cpu_planar);
++        }
++
++        if (cpu_ok && cpu_planar) {
++            /* Channel-planar output (SplitNet row_logits [1, 24, 104]): the
++             * declared dims already are the element order, no layout
++             * heuristic applies. */
++            uint32_t n = ti->n_elems;
++            if (!outputs[i].want_float) {
++                memcpy(dst, cpu_src, n * 2);
++            } else {
++                const float *f16lut = orknn_f16_to_f32_lut();
++                float *fdst = (float *)dst;
++                for (uint32_t j = 0; j < n; j++)
++                    fdst[j] = f16lut[cpu_src[j]];
++            }
++            orknn_log(2, "outputs_get: output[%u] %u bytes from the CPU op's tensor%s",
++                      idx, out_size, outputs[i].want_float ? " (float)" : "");
++            continue;
++        }
++        if (cpu_ok) {
++            /* NC1HWC2 the runtime wrote at the tensor's own storage (OBB's
++             * Concat outputs): detile below from there. */
++            src = (uint8_t *)cpu_src;
++        }
++
+         if (ti->n_dims == 4) {
+             /* 4D tensor: detile native layout → user format (NHWC/NCHW).
+              * dims are in NHWC order: [N, H, W, C].
+@@ -120,8 +172,63 @@ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+                  layout == 1 ? SRC_OFF_HWC1C2(n,h,w,c) : SRC_OFF_NC1HWC2(n,h,w,c))
+             (void)H_blk;
+ 
+-            if (outputs[i].want_float) {
+-                /* native → user float32 with dequantization */
++            if (outputs[i].want_float && ti->type == RKNN_TENSOR_FLOAT16) {
++                /* FP16 native NC1HWC2 layout (c2 = 8): [C/8][H][W][8] with
++                 * 16-byte atoms stored row-major (y line = W atoms), which
++                 * is also how the NPU model writes every tile.
++                 * dims follow the tensor's own format (NCHW tensors report
++                 * [N, C, H, W], NHWC tensors [N, H, W, C]) and the floats
++                 * are emitted in that same order, as the vendor API does. */
++                int nhwc = ti->fmt == RKNN_TENSOR_NHWC;
++                uint32_t fn = ti->dims[0];
++                uint32_t fc = nhwc ? ti->dims[3] : ti->dims[1];
++                uint32_t fh = nhwc ? ti->dims[1] : ti->dims[2];
++                uint32_t fw = nhwc ? ti->dims[2] : ti->dims[3];
++                uint32_t fc1 = (fc + 7) / 8;
++                const float *f16lut = orknn_f16_to_f32_lut();
++                float *fdst = (float *)dst;
++                for (uint32_t n = 0; n < fn; n++) {
++                    for (uint32_t g = 0; g < fc1; g++) {
++                        uint32_t cb = g * 8;
++                        uint32_t lanes = cb + 8 <= fc ? 8 : fc - cb;
++                        const uint16_t *src16 = (const uint16_t *)(src +
++                            ((uint64_t)(n * fc1 + g) * fh * fw) * 16);
++                        if (!nhwc && lanes == 8) {
++                            uint64_t hw_n = (uint64_t)fh * fw;
++                            float *d0 = fdst + (uint64_t)(n * fc + cb) * hw_n;
++                            float *p0 = d0, *p1 = d0 + hw_n, *p2 = d0 + 2 * hw_n,
++                                  *p3 = d0 + 3 * hw_n, *p4 = d0 + 4 * hw_n,
++                                  *p5 = d0 + 5 * hw_n, *p6 = d0 + 6 * hw_n,
++                                  *p7 = d0 + 7 * hw_n;
++                            for (uint64_t hw = 0; hw < hw_n; hw++, src16 += 8) {
++                                p0[hw] = f16lut[src16[0]];
++                                p1[hw] = f16lut[src16[1]];
++                                p2[hw] = f16lut[src16[2]];
++                                p3[hw] = f16lut[src16[3]];
++                                p4[hw] = f16lut[src16[4]];
++                                p5[hw] = f16lut[src16[5]];
++                                p6[hw] = f16lut[src16[6]];
++                                p7[hw] = f16lut[src16[7]];
++                            }
++                        } else if (!nhwc) {
++                            uint64_t hw_n = (uint64_t)fh * fw;
++                            float *d0 = fdst + (uint64_t)(n * fc + cb) * hw_n;
++                            for (uint64_t hw = 0; hw < hw_n; hw++, src16 += 8)
++                                for (uint32_t l = 0; l < lanes; l++)
++                                    d0[(uint64_t)l * hw_n + hw] = f16lut[src16[l]];
++                        } else {
++                            uint64_t hw_n = (uint64_t)fh * fw;
++                            float *base_out = fdst + (uint64_t)n * hw_n * fc + cb;
++                            for (uint64_t hw = 0; hw < hw_n; hw++, src16 += 8) {
++                                float *po = base_out + hw * fc;
++                                for (uint32_t l = 0; l < lanes; l++)
++                                    po[l] = f16lut[src16[l]];
++                            }
++                        }
++                    }
++                }
++            } else if (outputs[i].want_float) {
++                /* native int8 → user float32 with dequantization */
+                 float *fdst = (float *)dst;
+                 float scale = ti->scale;
+                 int32_t zp = ti->zp;
+@@ -158,6 +265,45 @@ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+             #undef SRC_OFF_HBWCH16
+             #undef SRC_OFF
+             #undef USER_OFF
++        } else if (ti->n_dims == 3 && ti->type == RKNN_TENSOR_FLOAT16 &&
++                   ti->fmt == RKNN_TENSOR_NCHW && ti->dims[1] > 0 &&
++                   ti->dims[2] > 0) {
++            /* Channels-first 3D FP16 output (YOLO detect head [1, C, A],
++             * also the flat 1-channel maps [1, 1, A]) in NC1HWC2 atoms,
++             * [C/8][A][8].  The planar result of a runtime-executed final
++             * Reshape was already read above. */
++            uint32_t N = ti->dims[0], C = ti->dims[1], A = ti->dims[2];
++            uint32_t C1 = (C + 7) / 8;
++            const uint16_t *src16 = (const uint16_t *)src;
++            const float *f16lut = orknn_f16_to_f32_lut();
++            float *fdst = (float *)dst;
++            uint16_t *dst16 = (uint16_t *)dst;
++            for (uint32_t n = 0; n < N; n++)
++                for (uint32_t g = 0; g < C1; g++) {
++                    uint32_t cb = g * 8;
++                    uint32_t lanes = cb + 8 <= C ? 8 : C - cb;
++                    const uint16_t *sp = src16 + (uint64_t)(n * C1 + g) * A * 8;
++                    if (!outputs[i].want_float) {
++                        for (uint32_t a = 0; a < A; a++, sp += 8)
++                            for (uint32_t l = 0; l < lanes; l++)
++                                dst16[(uint64_t)(n * C + cb + l) * A + a] = sp[l];
++                    } else if (lanes == 8) {
++                        float *d0 = fdst + (uint64_t)(n * C + cb) * A;
++                        float *p0 = d0, *p1 = d0 + A, *p2 = d0 + 2 * A, *p3 = d0 + 3 * A,
++                              *p4 = d0 + 4 * A, *p5 = d0 + 5 * A, *p6 = d0 + 6 * A, *p7 = d0 + 7 * A;
++                        for (uint32_t a = 0; a < A; a++, sp += 8) {
++                            p0[a] = f16lut[sp[0]]; p1[a] = f16lut[sp[1]];
++                            p2[a] = f16lut[sp[2]]; p3[a] = f16lut[sp[3]];
++                            p4[a] = f16lut[sp[4]]; p5[a] = f16lut[sp[5]];
++                            p6[a] = f16lut[sp[6]]; p7[a] = f16lut[sp[7]];
++                        }
++                    } else {
++                        float *d0 = fdst + (uint64_t)(n * C + cb) * A;
++                        for (uint32_t a = 0; a < A; a++, sp += 8)
++                            for (uint32_t l = 0; l < lanes; l++)
++                                d0[(uint64_t)l * A + a] = f16lut[sp[l]];
++                    }
++                }
+         } else if (ti->n_dims == 3 && ti->type == 1 /* FP16 */ &&
+                    ti->dims[2] > 0 && (ti->dims[2] % 8) == 0) {
+             /* FP16 3D tensor (e.g., [1, 1024, 768] transformer output).
+@@ -168,7 +314,21 @@ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+             uint32_t tile = 8;
+             uint32_t H_tiles = H / tile;
+             uint16_t *src16 = (uint16_t *)src;
+-            if (outputs[i].want_float) {
++            if (H_tiles == 0) {
++                /* A flat 1-channel map such as OBB's [1, 1, 8400]: every
++                 * position is one 8-channel atom of which only the first
++                 * lane is real. */
++                uint32_t n = ti->n_elems ? ti->n_elems : H * C;
++                if (outputs[i].want_float) {
++                    const float *f16lut = orknn_f16_to_f32_lut();
++                    float *fdst = (float *)dst;
++                    for (uint32_t j = 0; j < n; j++)
++                        fdst[j] = f16lut[src16[j * 8]];
++                } else {
++                    for (uint32_t j = 0; j < n; j++)
++                        ((uint16_t *)dst)[j] = src16[j * 8];
++                }
++            } else if (outputs[i].want_float) {
+                 float *fdst = (float *)dst;
+                 for (uint32_t ht = 0; ht < H_tiles; ht++)
+                     for (uint32_t hs = 0; hs < tile; hs++)
+@@ -186,6 +346,14 @@ int orknn_own_outputs_get(struct orknn_context *ctx, uint32_t n_outputs,
+                             dst16[(ht * tile + hs) * C + c] =
+                                 src16[ht * C * tile + c * tile + hs];
+             }
++        } else if (ti->type == RKNN_TENSOR_FLOAT16 && outputs[i].want_float) {
++            /* Non-4D FP16 output (e.g. SplitNet cls_logits [1,2]):
++             * contiguous FP16 → FP32. */
++            uint32_t n = ti->n_elems ? ti->n_elems : ti->size / 2;
++            __fp16 *src16 = (__fp16 *)src;
++            float *fdst = (float *)dst;
++            for (uint32_t j = 0; j < n; j++)
++                fdst[j] = (float)src16[j];
+         } else {
+             /* Other non-4D (e.g., 2D [1,1001]): direct copy. */
+             uint32_t copy_size = ti->size;
+diff --git a/openrknn/src/openrknn_run.c b/openrknn/src/openrknn_run.c
+index 21a2e03..1f6c12b 100644
+--- a/openrknn/src/openrknn_run.c
++++ b/openrknn/src/openrknn_run.c
+@@ -810,8 +810,24 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+      * by exNorm's auxiliary blob assignment (Phase 1 of #80). */
+     uint32_t em0d_block_idx = 0;
+     int em0d_in_run = 0; /* true while consecutive em=0x0d tasks of same op */
++    /* Split output selector. A Split lowers to one group of REFORMAT
++     * copies per output tensor and every group starts at template DST
++     * offset 0, so the group index (and with it the output tensor) is
++     * the number of earlier tasks of the same op whose DST offset is 0. */
++    uint32_t prev_op_for_split = UINT32_MAX;
++    uint32_t split_out_idx = 0;
+     /* Hoist debug env lookups out of the per-register hot path. */
+     int debug_patch = getenv("ORKNN_DEBUG_PATCH") ? 1 : 0;
++    uint32_t trace_lo = 0, trace_hi = 0;
++    /* exNorm bookkeeping: the op being patched and how many of its
++     * em=0x0d / em=0x1d tasks have gone by (see the exNorm block in
++     * the register loop). */
++    uint32_t xn_op = UINT32_MAX, xn_n0d = 0, xn_n1d = 0;
++    {
++        const char *tr = getenv("ORKNN_TRACE_TASKS");
++        if (tr && sscanf(tr, "%u-%u", &trace_lo, &trace_hi) != 2)
++            trace_lo = trace_hi = 0;
++    }
+     for (uint32_t t = 0; t < src_count; t++) {
+         uint32_t amt = tasks[t].f[6];
+         uint32_t enable_mask = tasks[t].f[2];
+@@ -843,7 +859,33 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+         }
+ 
+         uint64_t *entries = (uint64_t *)((uint8_t *)ctx->weight_bo.map + bo_off);
+-        uint32_t total = amt + 4;
++        /* The PC reads (amt + 1) * 2 entries per task; the terminator
++         * (target 0x0081) usually comes earlier. amt + 4 cut the loop at
++         * half the section and left late registers (RDMA_EW 0x5038 sits
++         * near the end) unpatched — the decode's element-wise anchors
++         * stayed at address 0. */
++        uint32_t total = (amt + 1) * 2;
++
++        uint32_t split_op = tasks[t].f[1];
++        if (tasks[t].f[2] == 0x18 && m->ops && split_op < m->op_count &&
++            strcmp(m->ops[split_op].type, "Split") == 0) {
++            uint32_t tmpl_dst = 0;
++            int have_dst = 0;
++            for (uint32_t e = 0; e < total; e++) {
++                uint64_t x = entries[e];
++                if ((x >> 48) == 0x0081) break;
++                if ((x & 0xffff) == 0x4020) {
++                    tmpl_dst = (uint32_t)(x >> 16);
++                    have_dst = 1;
++                }
++            }
++            if (split_op != prev_op_for_split) {
++                split_out_idx = 0;
++            } else if (have_dst && tmpl_dst == 0) {
++                split_out_idx++;
++            }
++            prev_op_for_split = split_op;
++        }
+ 
+         int is_conv = (enable_mask == 0x1d);
+         int is_reformat = (enable_mask == 0x18);
+@@ -946,6 +988,9 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+         uint32_t dst_tensor_off = 0;
+         uint32_t rdma_tensor_off = 0;
+         uint32_t ew_tensor_off = 0;
++        /* Index of a subgraph input (> 0) this task's primary input comes
++         * from, -1 when it reads the activation BO or the first input. */
++        int extra_src_input = -1;
+         uint32_t op_wt_bo_off = 0;
+         uint32_t op_bs_bo_off = 0;
+         /* op_in0_bo_off: weight-BO offset of the op's input_tensors[0]
+@@ -1025,6 +1070,10 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                  * This can't be expressed via a single `sub` variable.
+                  * The per-register overrides below handle this. */
+                 uint32_t tidx = oi->input_tensors[sub];
++                /* A model input beyond the first (SplitNet's ink_w) is
++                 * read by whichever op takes it: its data is in that
++                 * input's own BO. */
++                extra_src_input = orknn_input_index_of(m, tidx);
+                 if (tidx < m->tensor_count) {
+                     src_tensor_off = m->tensor_offsets[tidx];
+                     if (m->tensor_is_sg_output &&
+@@ -1043,13 +1092,13 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                 }
+             }
+             if (oi->output_count > 0) {
+-                /* Split lowers to one REFORMAT task per output tensor;
+-                 * the sub-task counter selects which output this task
+-                 * writes to. Mirrors the Concat rule on the src side. */
++                /* Split lowers to one group of REFORMAT copies per output
++                 * tensor; split_out_idx selects the output (a new group
++                 * starts whenever the template DST offset returns to 0). */
+                 int use_sub_dst = is_reformat &&
+-                                  strcmp(oi->type, "Split") == 0 &&
+-                                  reformat_sub_idx < oi->output_count;
+-                uint32_t dsub = use_sub_dst ? reformat_sub_idx : 0;
++                                  strcmp(oi->type, "Split") == 0;
++                uint32_t dsub = use_sub_dst ? split_out_idx : 0;
++                if (dsub >= oi->output_count) dsub = oi->output_count - 1;
+                 uint32_t tidx = oi->output_tensors[dsub];
+                 if (tidx < m->tensor_count) {
+                     dst_tensor_off = m->tensor_offsets[tidx];
+@@ -1166,6 +1215,14 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+         }
+         int is_input_consuming_task_for_src =
+             (op == m->input_consuming_op_idx);
++        /* BO holding the input this task reads: the first input's BO,
++         * or the BO of the further input the op takes its data from. */
++        uint32_t src_in_base = in_base;
++        if (!is_input_consuming_task_for_src && extra_src_input > 0 &&
++            ctx->input_bos && !ctx->unified_act) {
++            is_input_consuming_task_for_src = 1;
++            src_in_base = (uint32_t)ctx->input_bos[extra_src_input].dma_addr;
++        }
+ 
+         /* Phase 1 CVT patching. The template leaves CVT registers as
+          * placeholders for the first conv that reads raw user input;
+@@ -1382,30 +1439,200 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+             }
+         }
+ 
++        /* YOLO OBB / detect heads: a "Concat" op with four inputs whose last
++         * input is a weight blob lowers to two REFORMAT copies (box + cls
++         * into the output BO) followed by em=0x0d FC-mode 1x1 conv tasks that
++         * transform that buffer in place.  Weight = the last input's blob,
++         * and CNA src / DPU dst both address the op's output tensor. */
++        int is_head_fc = 0;
++        uint32_t head_fc_base = 0;
++        if (enable_mask == 0x0d && m->ops && op < m->op_count &&
++            m->tensor_weight_blob && m->wt_blob_offsets) {
++            const struct orknn_op_info *oi = &m->ops[op];
++            if (strcmp(oi->type, "Concat") == 0 && oi->input_count == 4) {
++                uint32_t last = oi->input_tensors[3];
++                is_head_fc = (last < m->tensor_count &&
++                              m->tensor_weight_blob[last] < m->wt_blob_count);
++            }
++        }
++        if (is_head_fc) {
++            head_fc_base =
++                (dst_is_sg_output && sg_out_bo_idx >= 0 &&
++                 (uint32_t)sg_out_bo_idx < m->n_outputs && !ctx->unified_act)
++                    ? (uint32_t)ctx->output_bos[sg_out_bo_idx].dma_addr
++                    : act_base + dst_tensor_off;
++        }
++
++        /* em=0x0d aux-LUT emitters: Transpose / exSDPAttention / exNorm /
++         * exLayerNorm need hidden or input[4+] LUT blobs for their em=0x0d
++         * tasks, and the YOLO head Concat (is_head_fc) takes its weight
++         * from input_tensors[3]. Conv-family ops (DFL 1x1 convs, Gemm)
++         * also lower to em=0x0d but take their weights from
++         * input_tensors[1] like any other conv. */
++        int em0d_aux_type = 0;
++        if (enable_mask == 0x0d && m->ops && op < m->op_count) {
++            const char *ot = m->ops[op].type;
++            em0d_aux_type =
++                is_head_fc || strstr(ot, "Transpose") ||
++                strstr(ot, "exSDPAttention") ||
++                strstr(ot, "exNorm") || strstr(ot, "exLayerNorm");
++        }
++
++        /* Tasks of a CPU-fallback op still pass through the NPU's PC so the
++         * persistent register file seen by later compact tasks stays valid,
++         * but with no unit enabled (enable byte 0 in the PC enable write)
++         * they move no data. The runtime then writes the op's result. */
++        int task_on_cpu = (m->ops && op < m->op_count && m->op_cpu && m->op_cpu[op]);
++        int task_em_cleared = 0;
++        /* DPU output cube of this task's own template (DPU_DATA_CUBE_WIDTH /
++         * HEIGHT + 1): one output plane is the slot offset the ConvAdd EW
++         * base carries (see the 0x5038 case). */
++        uint32_t cadd_w = 0, cadd_h = 0;
++
++        /* exNorm (LayerNorm over the channel axis) lowers to a fixed task
++         * sequence whose template addresses are all offsets inside the
++         * op's scratch tensor (input[3]):
++         *   em=0x0d #1  FC reduce-mean of x          (kernel input[4], fp16)
++         *   em=0x1d #1  broadcast of -mean, + x      (kernel `{out}_reduce_mean_output_weight`)
++         *   em=0x18     square, variance Newton steps (element-wise ops)
++         *   em=0x0d #2  FC reduce-mean of squares    (kernel input[5], bf16)
++         *   em=0x1d #2  broadcast of rsqrt, * (x-mean) (kernel `{out}_invsqrt_output_weight`)
++         *   em=0x18     * gamma + beta               (per-channel DMA operands)
++         * The first FC reads x itself; both broadcast convs combine their
++         * output with the tensor on their feature port (x, then x-mean)
++         * through the element-wise port. */
++        const uint32_t *xn_in = NULL;
++        int is_exnorm = 0;
++        uint32_t xn_x_off = 0, xn_scr_off = 0, xn_feat_val = 0;
++        if (m->ops && op < m->op_count && m->tensor_offsets &&
++            strncmp(m->ops[op].type, "exNorm", 6) == 0 &&
++            m->ops[op].input_count >= 6 &&
++            (is_conv || enable_mask == 0x0d || is_reformat)) {
++            is_exnorm = 1;
++            xn_in = m->ops[op].input_tensors;
++            xn_x_off = m->tensor_offsets[xn_in[0]];
++            xn_scr_off = m->tensor_offsets[xn_in[3]];
++            for (uint32_t e = 0; e < total; e++) {
++                if ((entries[e] >> 48) == 0x0081)
++                    break;
++                if ((entries[e] & 0xFFFF) == 0x5018)
++                    xn_feat_val = (uint32_t)(entries[e] >> 16);
++            }
++            if (xn_op != op) {
++                xn_op = op;
++                xn_n0d = 0;
++                xn_n1d = 0;
++            }
++        }
+         for (uint32_t e = 0; e < total; e++) {
+             uint16_t reg = entries[e] & 0xFFFF;
+             uint32_t val = (entries[e] >> 16) & 0xFFFFFFFF;
+             uint32_t new_val = val;
+             int do_patch = 0;
+ 
++            /* The regcmd ends at the previous entry's terminator: entries
++             * beyond it belong to the next task's section, and patching
++             * them here would poison the next op (its own pass is then
++             * skipped by the dedup table). */
++            if (e > 0 && (entries[e - 1] >> 48) == 0x0081)
++                break;
++            if (reg == 0x4030)
++                cadd_w = (val & 0x1fff) + 1;
++            else if (reg == 0x4034)
++                cadd_h = (val & 0x1fff) + 1;
++
++            /* The task ends at the PC_OPERATION_ENABLE entry (target
++             * 0x0081, register 0x0008); its value is the enable mask. */
++            if ((entries[e] >> 48) == 0x0081 && task_on_cpu &&
++                !task_em_cleared) {
++                new_val = val & ~0xffu;
++                do_patch = 1;
++                task_em_cleared = 1;
++            }
++
+             /* Dev: ORKNN_DEBUG_PATCH logs raw pre-patch vals for the
+              * main DMA-bearing registers on early tasks. Used when adding
+              * patch rules for new op types — pairs with the vendor oracle
+              * captured by librocketnpu/tests/intercept_swap.so DUMP_ALL_BOS. */
+             if (__builtin_expect(debug_patch != 0, 0) &&
+                 (reg == 0x1070 || reg == 0x1110 || reg == 0x5018 ||
+-                 reg == 0x4020) && t < 40) {
++                 reg == 0x4020) && t >= 40 && t < 50) {
+                 orknn_log(0, "dbg: t=%u op=%u em=0x%x reg=0x%04x raw_val=0x%08x",
+                           t, op, enable_mask, reg, val);
+             }
+ 
++            if (is_exnorm) {
++                int handled = 1;
++                switch (reg) {
++                case 0x1070:
++                    new_val = act_base + ((enable_mask == 0x0d && xn_n0d == 0)
++                                          ? xn_x_off : xn_scr_off) + val;
++                    break;
++                case 0x1110: {
++                    uint32_t ti = UINT32_MAX;
++                    if (enable_mask == 0x0d)
++                        ti = xn_in[xn_n0d == 0 ? 4 : 5];
++                    else if (is_conv)
++                        ti = xn_n1d == 0 ? m->ops[op].exnorm_rm_wt_tidx
++                                         : m->ops[op].exnorm_inv_wt_tidx;
++                    if (ti < m->tensor_count && m->tensor_weight_blob &&
++                        m->wt_blob_offsets &&
++                        m->tensor_weight_blob[ti] < m->wt_blob_count) {
++                        new_val = wt_base + m->wt_blob_offsets[m->tensor_weight_blob[ti]] + val;
++                    } else {
++                        handled = 0;
++                    }
++                    break;
++                }
++                case 0x5018:
++                case 0x5038:
++                    if (!is_conv) {
++                        new_val = act_base + xn_scr_off + val;
++                    } else if (xn_n1d == 0) {
++                        new_val = act_base + xn_x_off;
++                    } else if (reg == 0x5018) {
++                        new_val = act_base + xn_scr_off + val;
++                    } else {
++                        new_val = act_base + xn_scr_off + xn_feat_val;
++                    }
++                    break;
++                case 0x5020: /* per-channel gamma of the final REFORMAT */
++                case 0x502c: /* per-channel beta */
++                    if (is_exnorm_final_reformat) {
++                        uint32_t ti = xn_in[reg == 0x5020 ? 1 : 2];
++                        new_val = (ti < m->tensor_count && m->tensor_weight_blob &&
++                                   m->wt_blob_offsets &&
++                                   m->tensor_weight_blob[ti] < m->wt_blob_count)
++                                      ? wt_base + m->wt_blob_offsets[m->tensor_weight_blob[ti]] + val
++                                      : 0;
++                    } else {
++                        new_val = 0;
++                    }
++                    break;
++                default:
++                    handled = 0;
++                }
++                if (handled) {
++                    if (new_val != val) {
++                        entries[e] = (entries[e] & 0xFFFF000000000000ULL) |
++                                     ((uint64_t)new_val << 16) | (entries[e] & 0xFFFF);
++                        patched++;
++                    }
++                    continue;
++                }
++            }
++
+             switch (reg) {
+             case 0x1070: /* CNA_FEATURE_DATA_ADDR */
+-                if (is_input_consuming_task_for_src) {
++                if (is_head_fc) {
++                    /* Head FC conv reads the in-place concat buffer. */
++                    new_val = head_fc_base + val;
++                    do_patch = 1;
++                } else if (is_input_consuming_task_for_src) {
+                     /* First conv reads raw user input from input BO.
+                      * Template val is the intra-tile offset within the
+                      * input BO (usually 0 for the first tile). */
+-                    new_val = in_base + val;
++                    new_val = src_in_base + val;
+                     do_patch = 1;
+                 } else if (is_conv && src_is_sg_output &&
+                            src_sg_bo_idx >= 0 &&
+@@ -1468,10 +1695,11 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                  * points to input_tensors[1]'s blob which is the CONV
+                  * weight for multi-task ops like exNorm — wrong for the
+                  * em=0x0d continuation tasks which need auxiliary LUTs
+-                 * from input_tensors[4+] or anonymous hidden tensors. */
+-                if (enable_mask == 0x0d && val == 0 &&
+-                    !(m->ops && op < m->op_count &&
+-                      strncmp(m->ops[op].type, "exSoftmax", 9) == 0)) {
++                 * from input_tensors[4+] or anonymous hidden tensors.
++                 * em0d_aux_type gates this to the aux-LUT emitters so
++                 * plain conv-family ops (DFL 1x1 convs, Gemm) keep
++                 * their input_tensors[1] weight. */
++                if (enable_mask == 0x0d && val == 0 && em0d_aux_type) {
+                     /* em=0x0d non-softmax: look up the anonymous-blob
+                      * assignment table built at the top of this function.
+                      * This handles Transpose / exNorm / etc. ops whose
+@@ -1479,7 +1707,12 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                      * but IS present in the scan_blob_offsets table as
+                      * a type=6 anonymous entry. Phase 1 of #80. */
+                     uint32_t em0d_off = 0;
+-                    for (int k = 0; k < n_em0d_assign; k++) {
++                    if (is_head_fc) {
++                        const struct orknn_op_info *oi = &m->ops[op];
++                        uint32_t bi = m->tensor_weight_blob[oi->input_tensors[3]];
++                        em0d_off = m->wt_blob_offsets[bi];
++                    }
++                    for (int k = 0; k < n_em0d_assign && em0d_off == 0; k++) {
+                         if (em0d_blob_assign[k].op_idx == op) {
+                             em0d_off = em0d_blob_assign[k].blob_off;
+                             break;
+@@ -1562,6 +1795,9 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                      * the chain writes to the real output. */
+                     new_val = act_base + dst_tensor_off + val;
+                     do_patch = 1;
++                } else if (is_head_fc) {
++                    new_val = head_fc_base + val;
++                    do_patch = 1;
+                 } else if (enable_mask == 0x0d && m->ops &&
+                            op < m->op_count &&
+                            strncmp(m->ops[op].type, "exSoftmax", 9) == 0) {
+@@ -1655,7 +1891,7 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                      * a sentinel REFORMAT whose 0x5018 should point at
+                      * `wt_base + rc_off`, not the input BO. The
+                      * sentinel branch below handles that case. */
+-                    new_val = in_base + val;
++                    new_val = src_in_base + val;
+                     do_patch = 1;
+                 } else if (is_reformat && amt >= 1000) {
+                     /* Sentinel REFORMAT task — see DST_BASE comment. */
+@@ -1880,10 +2116,21 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                     do_patch = 1;
+                 } else if (is_conv && m->ops && op < m->op_count &&
+                     m->ops[op].input_count > 3) {
+-                    new_val = act_base + rdma_tensor_off + val;
++                    /* Fused-residual CONV (ConvAdd).  The template points one
++                     * output plane past the residual tensor's base: the
++                     * hardware keeps a conv-with-residual tensor in two-plane
++                     * slots (EW_SURF_STRIDE + EW_SURF_NOTCH walk them) and the
++                     * residual operand is the second plane of each.  QEMU
++                     * stores the fused result compactly at the tensor base,
++                     * so rebase by exactly that one plane; anything beyond it
++                     * is a real block offset (channel-split continuation). */
++                    uint32_t off = val & 0xFFFF;
++                    uint32_t plane = cadd_w && cadd_h ? cadd_w * cadd_h * 16 : 0;
++                    new_val = act_base + rdma_tensor_off +
++                              (off >= plane ? off - plane : 0);
+                     do_patch = 1;
+                 } else if (is_reformat && m->ops && op < m->op_count &&
+-                           ew_tensor_off &&
++                           m->ops[op].input_count >= 2 &&
+                            (strcmp(m->ops[op].type, "Add") == 0 ||
+                             strcmp(m->ops[op].type, "Sub") == 0 ||
+                             strcmp(m->ops[op].type, "Mul") == 0 ||
+@@ -1957,6 +2204,14 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                 break;
+             }
+ 
++            if (debug_patch && t >= 40 && t < 50 &&
++                (reg == 0x1070 || reg == 0x1110 || reg == 0x5018 ||
++                 reg == 0x4020)) {
++                orknn_log(0, "dbg2: t=%u op=%u em=0x%x reg=0x%04x "
++                          "val=0x%x new=0x%x patched=%d",
++                          t, op, enable_mask, reg, val, new_val,
++                          do_patch && new_val != val);
++            }
+             if (do_patch && new_val != val) {
+                 entries[e] = (entries[e] & 0xFFFF000000000000ULL) |
+                              ((uint64_t)new_val << 16) |
+@@ -1964,6 +2219,48 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+                 patched++;
+             }
+         }
++        if (is_exnorm) {
++            if (enable_mask == 0x0d)
++                xn_n0d++;
++            else if (is_conv)
++                xn_n1d++;
++        }
++        /* Dev: ORKNN_TRACE_TASKS=<lo>-<hi> prints the patched address
++         * registers of a task range as BO-relative offsets. */
++        if (trace_lo <= t && t <= trace_hi) {
++            uint32_t av[11] = {0};
++            static const uint32_t areg[11] = {
++                0x0010, 0x1070, 0x1110, 0x1140, 0x4020, 0x40c0,
++                0x5018, 0x5038, 0x5020, 0x502c, 0x5044};
++            for (uint32_t e = 0; e < total; e++) {
++                uint64_t x = entries[e];
++                if ((x >> 48) == 0x0081)
++                    break;
++                for (int k = 0; k < 11; k++)
++                    if ((x & 0xffff) == areg[k])
++                        av[k] = (uint32_t)(x >> 16);
++            }
++            char rel[11][24];
++            for (int k = 0; k < 11; k++) {
++                uint32_t v = av[k];
++                if (!v)
++                    snprintf(rel[k], sizeof(rel[k]), "0");
++                else if (v >= wt_base && v < wt_base + ctx->weight_bo.size)
++                    snprintf(rel[k], sizeof(rel[k]), "wt+%x", v - wt_base);
++                else if (v >= act_base && v < act_base + ctx->activation_bo.size)
++                    snprintf(rel[k], sizeof(rel[k]), "act+%x", v - act_base);
++                else if (v >= in_base && in_base && v < in_base + 0x100000)
++                    snprintf(rel[k], sizeof(rel[k]), "in+%x", v - in_base);
++                else if (v >= out_base && out_base && v < out_base + 0x100000)
++                    snprintf(rel[k], sizeof(rel[k]), "out+%x", v - out_base);
++                else
++                    snprintf(rel[k], sizeof(rel[k]), "%x", v);
++            }
++            orknn_log(0, "trace: t=%u op=%u em=0x%x 0010=%s src=%s wt=%s bs=%s dst=%s "
++                          "dst2=%s rdma=%s ew=%s 5020=%s 502c=%s 5044=%s",
++                      t, op, enable_mask, rel[0], rel[1], rel[2], rel[3], rel[4],
++                      rel[5], rel[6], rel[7], rel[8], rel[9], rel[10]);
++        }
+     }  /* end task loop */
+     }  /* end task-source loop */
+ 
+@@ -2062,15 +2359,147 @@ static void patch_regcmd_addresses(struct orknn_context *ctx)
+     free(patched_offsets);
+ }
+ 
++/* ======================================================================
++ * Single-core execution with CPU-fallback ops (see openrknn_cpu.c).
++ *
++ * Submits every task of the single-core segments in order — the tasks of
++ * a CPU op have their unit-enable byte cleared, so they only clock their
++ * registers through the NPU and keep the register file that later compact
++ * tasks inherit intact. Runs are split at op boundaries so that a CPU op
++ * executes right after its own tasks completed and before any consumer.
++ * ====================================================================== */
++/* Task-less CPU ops (op_taskless[]) with an index below `limit`: the NPU
++ * tasks submitted so far are flushed first, their producers have to be
++ * complete before the runtime reads the activation memory. */
++static int run_taskless_ops(struct orknn_context *ctx, uint32_t *cursor,
++                            uint32_t limit, uint32_t *done)
++{
++    struct orknn_model *m = &ctx->model;
++    int ret = 0;
++
++    if (limit > m->op_count)
++        limit = m->op_count;
++    for (uint32_t op = *cursor; op < limit && !ret; op++) {
++        if (!m->op_taskless || !m->op_taskless[op]) continue;
++        orknn_log(1, "run: op %u type %s (cpu, no task)", op, m->ops[op].type);
++        ret = orknn_cpu_run_op(ctx, op);
++        if (!ret)
++            (*done)++;
++    }
++    if (*cursor < limit)
++        *cursor = limit;
++    return ret;
++}
++
++static int run_segments_with_cpu_ops(struct orknn_context *ctx, uint32_t max_segs)
++{
++    struct orknn_model *m = &ctx->model;
++    struct run_task {
++        uint32_t f[8];
++        uint64_t regcmd_addr;
++    } __attribute__((packed));
++    const struct run_task *tasks = (const struct run_task *)ctx->task_bo.map;
++    int ret = 0;
++    uint32_t cpu_ops_done = 0;
++    uint32_t op_cursor = 0;
++
++    for (uint32_t i = 0; i < max_segs && !ret; i++) {
++        struct orknn_segment seg = m->segments[i];
++        uint32_t end = seg.sc_start + seg.task_number;
++        if (end > m->task_count) end = m->task_count;
++        uint32_t run_start = seg.sc_start;
++        for (uint32_t t = seg.sc_start; t < end && !ret; t++) {
++            uint32_t op = tasks[t].f[1];
++            /* The stream passed a re-tiling Reshape: it runs between the op
++             * before it and the first task of the op after it.  Only split the
++             * NPU segment when a taskless op actually sits in [op_cursor, op). */
++            if (op > op_cursor && op < m->op_count) {
++                int has_taskless = 0;
++                if (m->op_taskless) {
++                    for (uint32_t k = op_cursor; k < op; k++)
++                        if (m->op_taskless[k]) { has_taskless = 1; break; }
++                }
++                if (has_taskless) {
++                    if (run_start < t) {
++                        struct orknn_segment part = seg;
++                        part.sc_start = run_start;
++                        part.task_number = t - run_start;
++                        part.sc_count = part.task_number;
++                        ret = orknn_npu_submit(ctx->npu_fd, &ctx->task_bo, &part,
++                                               ctx->core_mask);
++                        run_start = t;
++                    }
++                    if (!ret)
++                        ret = run_taskless_ops(ctx, &op_cursor, op, &cpu_ops_done);
++                } else {
++                    op_cursor = op;
++                }
++            }
++            int on_cpu = m->ops && op < m->op_count && m->op_cpu && m->op_cpu[op];
++            orknn_log(2, "run: submit seg %u task %u op %u type %s%s", i, t, op,
++                      (m->ops && op < m->op_count) ? m->ops[op].type : "?",
++                      on_cpu ? " (cpu)" : "");
++            if (m->ops && op < m->op_count && m->ops[op].output_count > 0 &&
++                m->tensor_offsets) {
++                uint32_t ot = m->ops[op].output_tensors[0];
++                if (ot < m->tensor_count)
++                    orknn_log(2, "run: op %u %s out_tensor %u off 0x%x",
++                              op, m->ops[op].type, ot, m->tensor_offsets[ot]);
++            }
++            /* Last task of the op inside this segment? */
++            uint32_t next_op = (t + 1 < end) ? tasks[t + 1].f[1] : UINT32_MAX;
++            if (!on_cpu || next_op == op)
++                continue;
++            struct orknn_segment part = seg;
++            part.sc_start = run_start;
++            part.task_number = t + 1 - run_start;
++            part.sc_count = part.task_number;
++            ret = orknn_npu_submit(ctx->npu_fd, &ctx->task_bo, &part,
++                                   ctx->core_mask);
++            run_start = t + 1;
++            if (!ret) {
++                cpu_ops_done++;
++                ret = orknn_cpu_run_op(ctx, op);
++            }
++        }
++        if (!ret && run_start < end) {
++            struct orknn_segment part = seg;
++            part.sc_start = run_start;
++            part.task_number = end - run_start;
++            part.sc_count = part.task_number;
++            ret = orknn_npu_submit(ctx->npu_fd, &ctx->task_bo, &part,
++                                   ctx->core_mask);
++        }
++    }
++    /* A re-tiling Reshape behind the last task (an output reshape). */
++    if (!ret)
++        ret = run_taskless_ops(ctx, &op_cursor, m->op_count, &cpu_ops_done);
++    if (!ret && cpu_ops_done != m->n_cpu_ops)
++        orknn_log(0, "run: executed %u of %u cpu op(s)", cpu_ops_done,
++                  m->n_cpu_ops);
++    return ret ? RKNN_ERR_FAIL : RKNN_SUCC;
++}
++
++void orknn_own_prepare_run(struct orknn_context *ctx)
++{
++    if (!ctx || ctx->hw_elapse_time)
++        return;
++    /* Decide the CPU-fallback ops before patching: their tasks are
++     * stripped of their unit-enable byte (see patch_regcmd_addresses). */
++    orknn_cpu_detect(ctx);
++    orknn_log(1, "run: preparing DMA addresses...");
++    patch_regcmd_addresses(ctx);
++    ctx->hw_elapse_time = 1;
++}
++
+ int orknn_own_run(struct orknn_context *ctx, rknn_run_extend *extend)
+ {
+     (void)extend;
+     struct orknn_model *m = &ctx->model;
++    ctx->cpu_skip_until = 0;
+ 
+     if (!ctx->hw_elapse_time) {
+-        orknn_log(1, "run: first run, patching DMA addresses...");
+-        patch_regcmd_addresses(ctx);
+-        ctx->hw_elapse_time = 1;
++        orknn_own_prepare_run(ctx);
+     }
+ 
+     if (getenv("ORKNN_NO_SUBMIT")) {
+@@ -2085,6 +2514,13 @@ int orknn_own_run(struct orknn_context *ctx, rknn_run_extend *extend)
+         uint32_t v = (uint32_t)strtoul(getenv("ORKNN_MAX_SEGS"), NULL, 10);
+         if (v < max_segs) max_segs = v;
+     }
++    /* Ops with a CPU fallback are interleaved with NPU runs on the
++     * single-core task plan (see openrknn_cpu.c). */
++    int run_ret = RKNN_SUCC;
++    orknn_cpu_detect(ctx);
++    if (m->n_cpu_ops > 0 && __builtin_popcount(ctx->core_mask & 0x7) > 1)
++        orknn_log(1, "run: %u cpu op(s) present, using the single-core plan",
++                  m->n_cpu_ops);
+     /* ctx->task_bo was populated once by orknn_alloc_model_bos with the
+      * patched task data; each segment just replays a {sc_start, sc_count}
+      * slice into the NPU. No per-cycle rewrites needed (see task 9.4).
+@@ -2115,7 +2551,9 @@ int orknn_own_run(struct orknn_context *ctx, rknn_run_extend *extend)
+      * kernel-level context setup that openrknn's OWN mode doesn't do.
+      * See #80 for the full multi-core dispatch investigation. */
+ 
+-    if (mc_plan && mc_count > 0) {
++    if (m->n_cpu_ops > 0) {
++        run_ret = run_segments_with_cpu_ops(ctx, max_segs);
++    } else if (mc_plan && mc_count > 0) {
+         orknn_log(2, "run: multi-core submit (mask=0x%x, %u submits)",
+                   ctx->core_mask, mc_count);
+         for (uint32_t i = 0; i < mc_count; i++) {
+@@ -2151,6 +2589,24 @@ int orknn_own_run(struct orknn_context *ctx, rknn_run_extend *extend)
+                 }
+             }
+             struct orknn_segment seg_copy = m->segments[i];
++            if (g_orknn_log_level >= 2) {
++                for (uint32_t t = seg_copy.sc_start;
++                     t < seg_copy.sc_start + seg_copy.task_number; t++) {
++                    if (t >= m->task_count) break;
++                    uint32_t op = *(uint32_t *)(m->task_data + t * 40 + 4);
++                    orknn_log(2, "run: submit seg %u task %u op %u type %s",
++                              i, t, op,
++                              (m->ops && op < m->op_count) ? m->ops[op].type : "?");
++                    if (m->ops && op < m->op_count && m->ops[op].output_count > 0 &&
++                        m->tensor_offsets) {
++                        uint32_t ot = m->ops[op].output_tensors[0];
++                        if (ot < m->tensor_count)
++                            orknn_log(2, "run: op %u %s out_tensor %u off 0x%x",
++                                      op, m->ops[op].type, ot,
++                                      m->tensor_offsets[ot]);
++                    }
++                }
++            }
+             /* Dev: ORKNN_SEG<N>_TRIM_FIRST=K advances seg N's sc_start
+              * by K and reduces sc_count/task_number accordingly. Used
+              * to test whether skipping the first K tasks of a specific
+@@ -2193,6 +2649,7 @@ int orknn_own_run(struct orknn_context *ctx, rknn_run_extend *extend)
+         }
+     }
+ 
+-    ctx->run_count++;
+-    return RKNN_SUCC;
++    if (run_ret == RKNN_SUCC)
++        ctx->run_count++;
++    return run_ret;
+ }

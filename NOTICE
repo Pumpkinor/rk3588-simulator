@@ -1,0 +1,34 @@
+RK3588 NPU Simulator
+Copyright (c) 2026 RK3588 NPU Simulator contributors
+
+This project contains and/or builds against third-party software:
+
+1. QEMU 10.2.0 and the RK3588 machine/NPU model
+   Upstream QEMU: https://gitlab.com/qemu-project/qemu
+   QEMU tag v10.2.0, commit 698104725efad4b29079d857dfdebbd804e34c99
+   Model reference: https://github.com/widgetii/orangepi5plus-npu
+   License: GPL-2.0 (see COPYING and LICENSE)
+   The RK3588 machine model and NPU/IOMMU device model are distributed under
+   GPL-2.0-or-later, as declared in their source file headers.
+
+2. openrknn / orangepi5plus-npu
+   Upstream: https://github.com/widgetii/orangepi5plus-npu
+   Pinned source commit: 63a1e99cddc9e50da828db33c8ac3c33bf518368
+   License: MIT, as declared in the upstream source headers (see LICENSES/MIT.txt)
+   This repository distributes patches, not the upstream source tree. The
+   build script downloads upstream source at the pinned commit.
+
+3. Armbian vendor kernel
+   The vendor kernel image and loadable modules are NOT redistributed by this
+   project. The optional fetch script downloads them from Armbian for the
+   user's own local testing. Their licenses and redistribution terms remain
+   with their respective copyright holders.
+
+4. RKNN models
+   No trained or compiled models are included. Users must supply their own
+   `.rknn` files and confirm that they have the right to use and redistribute
+   them.
+
+This project is not affiliated with or endorsed by Rockchip, Orange Pi,
+Armbian, QEMU, or the openrknn maintainers. Product names are used only to
+describe compatibility.

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.patch -whitespace
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary

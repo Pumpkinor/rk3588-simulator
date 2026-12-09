@@ -1,0 +1,64 @@
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+exec > /dev/ttyS0 2>&1
+
+echo ""
+echo "=== QEMU RK3588 RKNN test ==="
+echo "Kernel: $(uname -r)"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if [ -e /dev/dri/renderD129 ] || [ -e /dev/dri/card0 ]; then
+        echo "/dev/dri available after ${i}s"
+        break
+    fi
+    sleep 1
+done
+echo "--- /dev/dri ---"
+ls -la /dev/dri 2>/dev/null || echo "no /dev/dri"
+echo "--- rknpu dmesg ---"
+dmesg | grep -i rknpu | head -20
+echo "--- iommu dmesg ---"
+dmesg | grep -i iommu | head -10
+echo "--- run test ---"
+if grep -q sim_dbg_patch /proc/cmdline; then
+    export ORKNN_DEBUG_PATCH=1
+fi
+if grep -q sim_out_disk /proc/cmdline; then
+    export SIM_OUT_DISK=/dev/vda
+fi
+export ORKNN_LOG_LEVEL=${ORKNN_LOG_LEVEL:-0}
+# sim_env=NAME=VALUE[;NAME=VALUE...] exports variables for the test app
+# (e.g. sim_env=ORKNN_CPU_OPS=Split;ORKNN_TMAP_RECORD=0).  Semicolons keep
+# comma-separated list values intact.  Parsed without sed/tr (this busybox
+# has neither applet).
+envs=""
+for w in $(cat /proc/cmdline); do
+    case "$w" in
+        sim_env=*) envs=${w#sim_env=} ;;
+    esac
+done
+if [ -n "$envs" ]; then
+    echo "env: $envs"
+    export ${envs//;/ }
+fi
+if [ -d /modules ]; then
+    for m in /modules/*.ko; do
+        insmod "$m" 2>/dev/null
+    done
+    sleep 1
+fi
+# SIM_TEST_ARGS lists extra model/input pairs (comma separated, e.g.
+# "/model.rknn,/input1.bin,/model2.rknn,/input2.bin"): one init/run/outputs
+# cycle each, outputs in disk slots cycle*4+i.
+if [ -n "${SIM_TEST_ARGS:-}" ]; then
+    /bin/test_rknn ${SIM_TEST_ARGS//,/ }
+elif [ -f /input.bin ]; then
+    /bin/test_rknn /model.rknn /input.bin
+else
+    /bin/test_rknn /model.rknn
+fi
+echo "TEST_EXIT=$?"
+echo "--- RKNN TEST COMPLETE ---"
+sync
+poweroff -f
